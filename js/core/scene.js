@@ -122,10 +122,13 @@ export class SceneManager {
         this.syncDustParticlesEffect();
 
         // Contact cards are ordinary scene meshes, so they can be disabled after
-        // startup without rebuilding any geometry or materials.
+        // startup without rebuilding any geometry or materials. Disable the back-wall
+        // diploma art spotlight on lower tiers to cut per-fragment lighting cost.
         this.scene?.traverse((object) => {
             if (object.userData.isContactShadow) {
                 object.visible = this._renderingConfig.enableContactShadows;
+            } else if (object.userData.isSecondaryAccentLight) {
+                object.visible = false;
             }
         });
 

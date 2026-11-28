@@ -18,12 +18,13 @@ export class ObjectFactory {
         this.interactiveObjects = [];
 
         // Initialize modular factories
+        const furnitureFactory = new FurnitureFactory(loadingManager);
         this.factories = {
-            furniture: new FurnitureFactory(loadingManager),
+            furniture: furnitureFactory,
             technology: new TechnologyFactory(lightingSystem),
             shelf: new ShelfObjectFactory(),
             desk: new DeskObjectFactory(),
-            wall: new WallObjectFactory()
+            wall: new WallObjectFactory(furnitureFactory)
         };
     }
 
@@ -85,9 +86,10 @@ export class ObjectFactory {
      * Kick off the deferred (post-reveal) texture loads -- diploma frame wood
      * grain and vinyl cover art. Call once, after the loading screen
      * has hidden.
+     * @param {(() => void) | null} [onTextureLoaded]
      */
-    loadDeferredTextures() {
-        this.factories.wall.loadDeferredTextures();
+    loadDeferredTextures(onTextureLoaded = null) {
+        this.factories.wall.loadDeferredTextures(onTextureLoaded);
     }
 
     waitForAssets() {

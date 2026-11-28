@@ -14,7 +14,6 @@ import {
     createScreenSmudgeTexture,
     addContactShadow
 } from '../systems/utils.js';
-import { applyKeycapLegends } from './keycap-legends.js';
 import { LIGHTING_CONFIG, OBJECT_ORIGINS } from '../config/config.js';
 import { MonitorRenderer } from './monitor-renderer.js';
 
@@ -32,56 +31,42 @@ export class TechnologyFactory {
         this.monitorRenderer = new MonitorRenderer();
         /** @type {THREE.CanvasTexture | null} */
         this.monitorTexture = null;
+        /** @type {Record<string, any> | null} */
+        this._monitorAssets = null;
     }
 
     /**
-     * Create realistic computer monitor with detailed design
-     * All part positions are relative to the monitor origin defined in this.origins.monitor
-     * @param {{ x: number, y: number, z: number, rotationX: number, rotationY: number, rotationZ: number }} [origin]
+     * Build shared monitor geometries, materials, and glare shader once so both
+     * desk monitors reuse identical GPU resources and shader variants.
      */
-    createMonitor(origin = this.origins.monitor) {
-        const group = new THREE.Group();
+    _getMonitorAssets() {
+        if (this._monitorAssets) return this._monitorAssets;
 
-        // Part offsets relative to monitor origin (origin is at base center)
-        // Screen faces forward (+Z), stand/arm is behind (-Z)
         const offsets = {
-            screen:      { x: 0,    y: 1.35, z: 0.05   },  // Screen in front (moved forward to prevent z-fighting)
-            bezel:       { x: 0,    y: 1.35, z: 0      },  // Bezel behind screen
-            innerBezel:  { x: 0,    y: 1.35, z: -0.02  },
-            led:         { x: 1.3,  y: 1.25, z: 0.02   },  // LED on front
-            arm:         { x: 0,    y: 0.65, z: -0.08  },  // Arm behind screen
-            upperJoint:  { x: 0,    y: 0.95, z: -0.08  },
-            lowerJoint:  { x: 0,    y: 0.35, z: -0.08  },
-            base:        { x: 0,    y: -0.09, z: -0.08 },  // Base behind screen
-            basePlate:   { x: 0,    y: -0.14, z: -0.08 },
-            logo:        { x: 0,    y: -0.07, z: 0.02  }   // Logo on front
+            led:        { x: 1.3, y: 1.25, z: 0.02  },
+            upperJoint: { x: 0,   y: 0.95, z: -0.08 },
+            lowerJoint: { x: 0,   y: 0.35, z: -0.08 },
+            basePlate:  { x: 0,   y: -0.14, z: -0.08 }
         };
 
-        // Render the same browser-window content used for scrolling before the
-        // monitor enters the scene. This removes the first-frame/first-scroll design
-        // swap and leaves MonitorRenderer as the single content source (P2-4).
         if (!this.monitorTexture) {
             this.monitorTexture = new THREE.CanvasTexture(this.monitorRenderer.createMonitorCanvas(0));
+            this.monitorTexture.colorSpace = THREE.SRGBColorSpace;
+            this.monitorTexture.anisotropy = 16;
+            this.monitorTexture.minFilter = THREE.LinearMipmapLinearFilter;
+            this.monitorTexture.magFilter = THREE.LinearFilter;
+            this.monitorTexture.generateMipmaps = true;
         }
         const texture = this.monitorTexture;
+        const roughnessMap = createRoughnessVariationTexture();
 
-        // Canvas pixels represent display colors, so keep the texture in sRGB.
-        texture.colorSpace = THREE.SRGBColorSpace;
-        
-        texture.anisotropy = 16;
-        texture.minFilter = THREE.LinearMipmapLinearFilter;
-        texture.magFilter = THREE.LinearFilter;
-        texture.generateMipmaps = true;
-
-        // Main LCD screen with moderate emissive glow
-        const screenGeometry = new THREE.BoxGeometry(3.2, 1.4, 0.05);
         const frontScreenMaterial = new THREE.MeshPhysicalMaterial({
             map: texture,
             emissive: 0xaabbcc,
             emissiveMap: texture,
             emissiveIntensity: 1.15,
-            roughness: 0.15, // Lower roughness for realistic screen reflection
-            roughnessMap: createScreenSmudgeTexture(), // faint fingerprint/smudge catches env light when the screen is dark
+            roughness: 0.15,
+            roughnessMap: createScreenSmudgeTexture(),
             metalness: 0.0,
             clearcoat: 0.45,
             clearcoatRoughness: 0.08,
@@ -94,7 +79,6 @@ export class TechnologyFactory {
             metalness: 0.5
         });
 
-        // Apply texture only to the front face (index 4) to prevent edge aliasing
         const screenMaterials = [
             sideScreenMaterial, // +x
             sideScreenMaterial, // -x
@@ -104,193 +88,52 @@ export class TechnologyFactory {
             sideScreenMaterial  // -z
         ];
 
-        const screen = new THREE.Mesh(screenGeometry, screenMaterials);
-        screen.position.set(offsets.screen.x, offsets.screen.y, offsets.screen.z);
-        screen.castShadow = false;
-        screen.receiveShadow = false; // Disable receiving shadows to prevent acne/artifacts
-        screen.userData = { isScreen: true };
-        screen.layers.enable(1); // Add to bloom layer
-        group.add(screen);
-
-        // Dynamic screen glare overlay - responds to actual light positions
-        const glareGeometry = new THREE.PlaneGeometry(3.18, 1.38);
-        let glareMaterial;
-
-        if (this.lightingSystem) {
-            // Use dynamic glare shader from lighting system
-            glareMaterial = this.lightingSystem.createGlareMaterial({
+        const glareMaterial = this.lightingSystem
+            ? this.lightingSystem.createGlareMaterial({
                 glareIntensity: 0.35,
                 glareSharpness: 6.0,
                 fresnelPower: 2.5
-            });
-        } else {
-            // Fallback to simple material if lighting system not available
-            glareMaterial = new THREE.MeshBasicMaterial({
+            })
+            : new THREE.MeshBasicMaterial({
                 color: 0xffffff,
                 transparent: true,
                 opacity: 0.05,
                 depthWrite: false,
                 blending: THREE.AdditiveBlending
             });
-        }
 
-        const glareOverlay = new THREE.Mesh(glareGeometry, glareMaterial);
-        glareOverlay.position.set(offsets.screen.x, offsets.screen.y, offsets.screen.z + 0.03);
-        glareOverlay.renderOrder = 1;
-
-        // Store material reference for camera updates
-        if (this.lightingSystem) {
-            glareOverlay.userData.glareMaterial = glareMaterial;
-        }
-        group.add(glareOverlay);
-
-        // A point-based screen bounce keeps the same cool desk illumination
-        // without requiring WebGPU's optional LTC lookup textures.
-        const screenLight = new THREE.PointLight(0xd0e0ff, 0.85, 4.5, 2);
-        screenLight.position.set(offsets.screen.x, offsets.screen.y, offsets.screen.z + 0.05);
-        group.add(screenLight);
-
-        // Store light reference for external access
-        group.userData.screenLight = screenLight;
-
-        // Screen bezel (realistic thickness)
-        const bezelGeometry = createBeveledBox(3.4, 1.6, 0.12, 0.006, 3);
-        const bezelMaterial = new THREE.MeshPhysicalMaterial({
-            color: 0x1a1a1a,
-            roughness: 0.3,
-            roughnessMap: createRoughnessVariationTexture(),
-            metalness: 0.0,
-            clearcoat: 0.2,
-            clearcoatRoughness: 0.55
-        });
-        const bezel = new THREE.Mesh(bezelGeometry, bezelMaterial);
-        bezel.position.set(offsets.bezel.x, offsets.bezel.y, offsets.bezel.z);
-        bezel.castShadow = true;
-        bezel.receiveShadow = true;
-        group.add(bezel);
-
-        // Inner bezel for screen
-        const innerBezelGeometry = createBeveledBox(3.25, 1.45, 0.08, 0.005, 3);
-        const innerBezelMaterial = new THREE.MeshStandardMaterial({
-            color: 0x0a0a0a,
-            roughness: 0.1,
-            metalness: 0.9
-        });
-        const innerBezel = new THREE.Mesh(innerBezelGeometry, innerBezelMaterial);
-        innerBezel.position.set(offsets.innerBezel.x, offsets.innerBezel.y, offsets.innerBezel.z);
-        innerBezel.castShadow = true;
-        innerBezel.receiveShadow = true;
-        group.add(innerBezel);
-
-        // Power LED indicator
-        const ledGeometry = new THREE.SphereGeometry(0.02, 8, 8);
-        const ledMaterial = new THREE.MeshStandardMaterial({
-            color: 0x00ff00,
-            emissive: 0x00ff00,
-            emissiveIntensity: 1.0,
-            transparent: true,
-            opacity: 0.8
-        });
-        const led = new THREE.Mesh(ledGeometry, ledMaterial);
-        led.position.set(offsets.led.x, offsets.led.y, offsets.led.z);
-        led.layers.enable(1); // Add to bloom layer
-        group.add(led);
-
-        // Control buttons — merged into a single draw call
+        // Control buttons — merged once
         const buttonGeometry = new THREE.BoxGeometry(0.08, 0.03, 0.02);
-        const buttonMaterial = new THREE.MeshStandardMaterial({
-            color: 0x2a2a2a,
-            roughness: 0.2,
-            metalness: 0.8
-        });
         const buttonGeometries = [];
         for (let i = 0; i < 3; i++) {
             const bg = buttonGeometry.clone();
             bg.translate(offsets.led.x - 0.15, offsets.led.y + 0.1 + (i * 0.05), offsets.led.z);
             buttonGeometries.push(bg);
         }
-        const mergedButtons = new THREE.Mesh(
-            BufferGeometryUtils.mergeGeometries(buttonGeometries),
-            buttonMaterial
-        );
-        mergedButtons.castShadow = true;
-        group.add(mergedButtons);
+        const mergedButtonsGeo = BufferGeometryUtils.mergeGeometries(buttonGeometries);
+        buttonGeometries.forEach((g) => g.dispose());
+        buttonGeometry.dispose();
 
-        // Monitor arm with articulated joints
-        const armGeometry = new THREE.CylinderGeometry(0.06, 0.08, 2, 16);
-        const armMaterial = new THREE.MeshStandardMaterial({
-            color: 0x2a2a2a,
-            roughness: 0.4,
-            roughnessMap: createRoughnessVariationTexture(),
-            metalness: 0.7
-        });
-        const arm = new THREE.Mesh(armGeometry, armMaterial);
-        arm.position.set(offsets.arm.x, offsets.arm.y, offsets.arm.z);
-        arm.castShadow = true;
-        arm.receiveShadow = true;
-        group.add(arm);
-
-        // Joint spheres — merged into a single draw call
+        // Joint spheres — merged once
         const jointGeometry = new THREE.SphereGeometry(0.08, 16, 16);
-        const jointMaterial = new THREE.MeshStandardMaterial({
-            color: 0x3a3a3a,
-            roughness: 0.2,
-            roughnessMap: createRoughnessVariationTexture(),
-            metalness: 0.8
-        });
         const upperJointGeo = jointGeometry.clone();
         upperJointGeo.translate(offsets.upperJoint.x, offsets.upperJoint.y, offsets.upperJoint.z);
         const lowerJointGeo = jointGeometry.clone();
         lowerJointGeo.translate(offsets.lowerJoint.x, offsets.lowerJoint.y, offsets.lowerJoint.z);
-        const mergedJoints = new THREE.Mesh(
-            BufferGeometryUtils.mergeGeometries([upperJointGeo, lowerJointGeo]),
-            jointMaterial
-        );
-        mergedJoints.castShadow = true;
-        mergedJoints.receiveShadow = true;
-        group.add(mergedJoints);
+        const mergedJointsGeo = BufferGeometryUtils.mergeGeometries([upperJointGeo, lowerJointGeo]);
+        upperJointGeo.dispose();
+        lowerJointGeo.dispose();
+        jointGeometry.dispose();
 
-        // V-shaped base with rubber feet
-        const baseGeometry = new THREE.CylinderGeometry(0.25, 0.35, 0.12, 24);
-        const baseMaterial = new THREE.MeshStandardMaterial({
-            color: 0x1a1a1a,
-            roughness: 0.4,
-            roughnessMap: createRoughnessVariationTexture(),
-            metalness: 0.6
-        });
-        const base = new THREE.Mesh(baseGeometry, baseMaterial);
-        base.position.set(offsets.base.x, offsets.base.y, offsets.base.z);
-        base.castShadow = true;
-        base.receiveShadow = true;
-        group.add(base);
-
-        // Base plate detail
-        const basePlateGeometry = new THREE.CylinderGeometry(0.35, 0.35, 0.02, 24);
-        const basePlateMaterial = new THREE.MeshStandardMaterial({
-            color: 0x1a1a1a,
-            roughness: 0.3,
-            metalness: 0.9
-        });
-        const basePlate = new THREE.Mesh(basePlateGeometry, basePlateMaterial);
-        basePlate.position.set(offsets.basePlate.x, offsets.basePlate.y, offsets.basePlate.z);
-        basePlate.castShadow = true;
-        basePlate.receiveShadow = true;
-        group.add(basePlate);
-
-        // Rubber feet — merged into a single draw call
+        // Rubber feet — merged once
         const footGeometry = new THREE.CylinderGeometry(0.04, 0.04, 0.02, 16);
-        const footMaterial = new THREE.MeshStandardMaterial({
-            color: 0x2a2a2a,
-            roughness: 0.9,
-            metalness: 0.0
-        });
         const footOffsets = [
             { x: -0.15, y: 0, z: -0.1 },
             { x:  0.15, y: 0, z: -0.1 },
             { x: -0.15, y: 0, z:  0.1 },
             { x:  0.15, y: 0, z:  0.1 }
         ];
-        const footGeometries = footOffsets.map(footOff => {
+        const footGeometries = footOffsets.map((footOff) => {
             const fg = footGeometry.clone();
             fg.translate(
                 offsets.basePlate.x + footOff.x,
@@ -299,21 +142,171 @@ export class TechnologyFactory {
             );
             return fg;
         });
-        const mergedFeet = new THREE.Mesh(
-            BufferGeometryUtils.mergeGeometries(footGeometries),
-            footMaterial
-        );
+        const mergedFeetGeo = BufferGeometryUtils.mergeGeometries(footGeometries);
+        footGeometries.forEach((g) => g.dispose());
+        footGeometry.dispose();
+
+        this._monitorAssets = {
+            screenGeometry: new THREE.BoxGeometry(3.2, 1.4, 0.05),
+            screenMaterials,
+            glareGeometry: new THREE.PlaneGeometry(3.18, 1.38),
+            glareMaterial,
+            bezelGeometry: createBeveledBox(3.4, 1.6, 0.12, 0.006, 3),
+            bezelMaterial: new THREE.MeshPhysicalMaterial({
+                color: 0x1a1a1a,
+                roughness: 0.3,
+                roughnessMap,
+                metalness: 0.0,
+                clearcoat: 0.2,
+                clearcoatRoughness: 0.55
+            }),
+            innerBezelGeometry: createBeveledBox(3.25, 1.45, 0.08, 0.005, 3),
+            innerBezelMaterial: new THREE.MeshStandardMaterial({
+                color: 0x0a0a0a,
+                roughness: 0.1,
+                metalness: 0.9
+            }),
+            ledGeometry: new THREE.SphereGeometry(0.02, 8, 8),
+            ledMaterial: new THREE.MeshStandardMaterial({
+                color: 0x00ff00,
+                emissive: 0x00ff00,
+                emissiveIntensity: 1.0,
+                transparent: true,
+                opacity: 0.8
+            }),
+            mergedButtonsGeo,
+            buttonMaterial: new THREE.MeshStandardMaterial({
+                color: 0x2a2a2a,
+                roughness: 0.2,
+                metalness: 0.8
+            }),
+            armGeometry: new THREE.CylinderGeometry(0.06, 0.08, 2, 16),
+            armMaterial: new THREE.MeshStandardMaterial({
+                color: 0x2a2a2a,
+                roughness: 0.4,
+                roughnessMap,
+                metalness: 0.7
+            }),
+            mergedJointsGeo,
+            jointMaterial: new THREE.MeshStandardMaterial({
+                color: 0x3a3a3a,
+                roughness: 0.2,
+                roughnessMap,
+                metalness: 0.8
+            }),
+            baseGeometry: new THREE.CylinderGeometry(0.25, 0.35, 0.12, 24),
+            baseMaterial: new THREE.MeshStandardMaterial({
+                color: 0x1a1a1a,
+                roughness: 0.4,
+                roughnessMap,
+                metalness: 0.6
+            }),
+            basePlateGeometry: new THREE.CylinderGeometry(0.35, 0.35, 0.02, 24),
+            basePlateMaterial: new THREE.MeshStandardMaterial({
+                color: 0x1a1a1a,
+                roughness: 0.3,
+                metalness: 0.9
+            }),
+            mergedFeetGeo,
+            footMaterial: new THREE.MeshStandardMaterial({
+                color: 0x2a2a2a,
+                roughness: 0.9,
+                metalness: 0.0
+            }),
+            logoGeometry: new THREE.BoxGeometry(0.1, 0.01, 0.05),
+            logoMaterial: new THREE.MeshStandardMaterial({
+                color: 0xaaaaaa,
+                roughness: 0.2,
+                metalness: 0.8
+            })
+        };
+
+        return this._monitorAssets;
+    }
+
+    /**
+     * Create realistic computer monitor with detailed design.
+     * Both left and right monitors share geometries, materials, and glare shader.
+     * @param {{ x: number, y: number, z: number, rotationX: number, rotationY: number, rotationZ: number }} [origin]
+     */
+    createMonitor(origin = this.origins.monitor) {
+        const group = new THREE.Group();
+        const assets = this._getMonitorAssets();
+
+        const offsets = {
+            screen:     { x: 0,   y: 1.35,  z: 0.05  },
+            bezel:      { x: 0,   y: 1.35,  z: 0     },
+            innerBezel: { x: 0,   y: 1.35,  z: -0.02 },
+            led:        { x: 1.3, y: 1.25,  z: 0.02  },
+            arm:        { x: 0,   y: 0.65,  z: -0.08 },
+            base:       { x: 0,   y: -0.09, z: -0.08 },
+            basePlate:  { x: 0,   y: -0.14, z: -0.08 },
+            logo:       { x: 0,   y: -0.07, z: 0.02  }
+        };
+
+        const screen = new THREE.Mesh(assets.screenGeometry, assets.screenMaterials);
+        screen.position.set(offsets.screen.x, offsets.screen.y, offsets.screen.z);
+        screen.castShadow = false;
+        screen.receiveShadow = false;
+        screen.userData = { isScreen: true };
+        group.add(screen);
+
+        const glareOverlay = new THREE.Mesh(assets.glareGeometry, assets.glareMaterial);
+        glareOverlay.position.set(offsets.screen.x, offsets.screen.y, offsets.screen.z + 0.03);
+        glareOverlay.renderOrder = 1;
+        if (this.lightingSystem) {
+            glareOverlay.userData.glareMaterial = assets.glareMaterial;
+        }
+        group.add(glareOverlay);
+
+        const bezel = new THREE.Mesh(assets.bezelGeometry, assets.bezelMaterial);
+        bezel.position.set(offsets.bezel.x, offsets.bezel.y, offsets.bezel.z);
+        bezel.castShadow = true;
+        bezel.receiveShadow = true;
+        group.add(bezel);
+
+        const innerBezel = new THREE.Mesh(assets.innerBezelGeometry, assets.innerBezelMaterial);
+        innerBezel.position.set(offsets.innerBezel.x, offsets.innerBezel.y, offsets.innerBezel.z);
+        innerBezel.castShadow = true;
+        innerBezel.receiveShadow = true;
+        group.add(innerBezel);
+
+        const led = new THREE.Mesh(assets.ledGeometry, assets.ledMaterial);
+        led.position.set(offsets.led.x, offsets.led.y, offsets.led.z);
+        group.add(led);
+
+        const mergedButtons = new THREE.Mesh(assets.mergedButtonsGeo, assets.buttonMaterial);
+        mergedButtons.castShadow = true;
+        group.add(mergedButtons);
+
+        const arm = new THREE.Mesh(assets.armGeometry, assets.armMaterial);
+        arm.position.set(offsets.arm.x, offsets.arm.y, offsets.arm.z);
+        arm.castShadow = true;
+        arm.receiveShadow = true;
+        group.add(arm);
+
+        const mergedJoints = new THREE.Mesh(assets.mergedJointsGeo, assets.jointMaterial);
+        mergedJoints.castShadow = true;
+        mergedJoints.receiveShadow = true;
+        group.add(mergedJoints);
+
+        const base = new THREE.Mesh(assets.baseGeometry, assets.baseMaterial);
+        base.position.set(offsets.base.x, offsets.base.y, offsets.base.z);
+        base.castShadow = true;
+        base.receiveShadow = true;
+        group.add(base);
+
+        const basePlate = new THREE.Mesh(assets.basePlateGeometry, assets.basePlateMaterial);
+        basePlate.position.set(offsets.basePlate.x, offsets.basePlate.y, offsets.basePlate.z);
+        basePlate.castShadow = true;
+        basePlate.receiveShadow = true;
+        group.add(basePlate);
+
+        const mergedFeet = new THREE.Mesh(assets.mergedFeetGeo, assets.footMaterial);
         mergedFeet.castShadow = true;
         group.add(mergedFeet);
 
-        // Logo (subtle brand indicator)
-        const logoGeometry = new THREE.BoxGeometry(0.1, 0.01, 0.05);
-        const logoMaterial = new THREE.MeshStandardMaterial({
-            color: 0xaaaaaa,
-            roughness: 0.2,
-            metalness: 0.8
-        });
-        const logo = new THREE.Mesh(logoGeometry, logoMaterial);
+        const logo = new THREE.Mesh(assets.logoGeometry, assets.logoMaterial);
         logo.position.set(offsets.logo.x, offsets.logo.y, offsets.logo.z);
         logo.castShadow = true;
         group.add(logo);
@@ -325,212 +318,6 @@ export class TechnologyFactory {
         applyOrigin(group, origin, true); // Static object
         group.userData.name = 'monitor';
         group.userData.label = 'Monitor - About Me';
-        return group;
-    }
-
-    /**
-     * Create mechanical keyboard using InstancedMesh for performance
-     * Batches all keycaps into a single draw call
-     */
-    createKeyboard() {
-        const group = new THREE.Group();
-        const origin = this.origins.keyboard;
-
-        const offsets = {
-            base:      { x: 0, y: -0.165, z: 0     },
-            case:      { x: 0, y: -0.08,  z: 0     },
-            wristRest: { x: 0, y: -0.16,  z: -0.45 },
-            keys:      { x: 0, y: -0.08,  z: 0     },
-            leds:      { x: 0, y: -0.04,  z: -0.35 },
-            port:      { x: 0, y: -0.17,  z: 0.41  }
-        };
-
-        // Shared materials
-        const metalMaterial = new THREE.MeshStandardMaterial({
-            color: 0x3a3a3a,
-            roughness: 0.55,
-            roughnessMap: createRoughnessVariationTexture(),
-            metalness: 0.5
-        });
-        const darkMaterial = new THREE.MeshPhysicalMaterial({
-            color: 0x2a2a2a,
-            roughness: 0.7,
-            roughnessMap: createRoughnessVariationTexture(),
-            metalness: 0.3,
-            clearcoat: 0.15,
-            clearcoatRoughness: 0.55
-        });
-
-        // Keyboard base
-        const baseGeometry = createBeveledBox(2.1, 0.05, 0.85, 0.006, 2);
-        const base = new THREE.Mesh(baseGeometry, metalMaterial);
-        base.position.set(offsets.base.x, offsets.base.y, offsets.base.z);
-        base.castShadow = true;
-        base.receiveShadow = true;
-        group.add(base);
-
-        // Keyboard case
-        const caseGeometry = createBeveledBox(2.0, 0.12, 0.8, 0.008, 2);
-        const keyboardCase = new THREE.Mesh(caseGeometry, darkMaterial);
-        keyboardCase.position.set(offsets.case.x, offsets.case.y, offsets.case.z);
-        keyboardCase.rotation.x = -Math.PI / 36;
-        keyboardCase.castShadow = true;
-        keyboardCase.receiveShadow = true;
-        group.add(keyboardCase);
-
-        // Wrist rest
-        const wristRestGeometry = new THREE.BoxGeometry(2.1, 0.03, 0.15);
-        const wristRest = new THREE.Mesh(wristRestGeometry, darkMaterial);
-        wristRest.position.set(offsets.wristRest.x, offsets.wristRest.y, offsets.wristRest.z);
-        wristRest.castShadow = true;
-        wristRest.receiveShadow = true;
-        group.add(wristRest);
-
-        // Keyboard layout - collect all key positions first
-        const layout = [
-            { row: 0, keys: ['ESC', 'F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F9', 'F10', 'F11', 'F12'], special: { 'ESC': 0.9, 'F1': 0.6, 'F2': 0.6, 'F3': 0.6, 'F4': 0.6, 'F5': 0.6, 'F6': 0.6, 'F7': 0.6, 'F8': 0.6, 'F9': 0.6, 'F10': 0.6, 'F11': 0.6, 'F12': 0.6 } },
-            { row: 1, keys: ['`', '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', 'BACK'], special: { 'BACK': 1.2 } },
-            { row: 2, keys: ['TAB', 'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', '[', ']', '\\'], special: { 'TAB': 0.8, '\\': 0.8 } },
-            { row: 3, keys: ['CAPS', 'A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L', ';', "'", 'ENTER'], special: { 'CAPS': 1.0, 'ENTER': 1.4 } },
-            { row: 4, keys: ['SHIFT', 'Z', 'X', 'C', 'V', 'B', 'N', 'M', ',', '.', '/', 'SHIFT'], special: { 'SHIFT': 1.6 } }
-        ];
-
-        const keySpacing = 0.11;
-        const rowOffset = -0.8;
-        const colOffset = 0.32;
-
-        // Collect all key transforms
-        const keyTransforms = [];
-
-        layout.forEach((rowData, rowIndex) => {
-            let currentX = -rowOffset + 0.15;
-            rowData.keys.forEach((key) => {
-                const width = (rowData.special[key] || 1.0) * keySpacing;
-                const keyZ = offsets.keys.z + colOffset - rowIndex * keySpacing;
-                const slopeOffset = Math.sin(Math.PI / 36) * keyZ;
-
-                keyTransforms.push({
-                    x: offsets.keys.x + currentX - width/2,
-                    y: offsets.keys.y + slopeOffset + 0.08,
-                    z: keyZ,
-                    scaleX: width * 0.9,
-                    scaleZ: keySpacing * 0.9,
-                    label: key
-                });
-
-                currentX -= width + 0.005;
-            });
-        });
-
-        // Add spacebar (blank — the label is what a real spacebar shows)
-        const spacebarZ = offsets.keys.z + colOffset - 5 * keySpacing;
-        const spacebarSlopeOffset = Math.sin(Math.PI / 36) * spacebarZ;
-        keyTransforms.push({
-            x: offsets.keys.x + 0.05,
-            y: offsets.keys.y + spacebarSlopeOffset + 0.08,
-            z: spacebarZ,
-            scaleX: 1.5,
-            scaleZ: keySpacing * 0.9,
-            label: ''
-        });
-
-        // Add arrow keys. The user sits on the group's -Z side, so their right
-        // runs along -X: the more negative X of the two side keys is the right arrow.
-        const arrowKeys = [
-            { x: -0.5,  z: colOffset - 5 * keySpacing, label: '↓' },
-            { x: -0.5,  z: colOffset - 4 * keySpacing, label: '↑' },
-            { x: -0.39, z: colOffset - 5 * keySpacing, label: '←' },
-            { x: -0.61, z: colOffset - 5 * keySpacing, label: '→' }
-        ];
-
-        arrowKeys.forEach(arrow => {
-            const arrowZ = offsets.keys.z + arrow.z + 0.12;
-            const arrowSlopeOffset = Math.sin(Math.PI / 36) * arrowZ;
-            keyTransforms.push({
-                x: offsets.keys.x + arrow.x - 0.27,
-                y: offsets.keys.y + arrowSlopeOffset + 0.08,
-                z: arrowZ,
-                scaleX: keySpacing * 0.9,
-                scaleZ: keySpacing * 0.9,
-                label: arrow.label
-            });
-        });
-
-        // Create instanced mesh for all keycaps (single draw call).
-        // Unit footprint with draft-angle taper and a shallow top dish; per-key
-        // width/depth is applied via the instance matrix's non-uniform X/Z scale.
-        // Cloned because the legend pass below adds a per-instance attribute, and
-        // createKeycapGeometry hands out cached geometries shared by dimension key.
-        const keycapGeometry = createKeycapGeometry(1, 1, 0.04, 0.82, 0.14, 2).clone();
-        const keycapMaterial = new THREE.MeshStandardMaterial({
-            color: 0xf0f0f0,
-            roughness: 0.85,
-            metalness: 0.0,
-            vertexColors: true
-        });
-
-        const keycapInstances = new THREE.InstancedMesh(
-            keycapGeometry,
-            keycapMaterial,
-            keyTransforms.length
-        );
-
-        const matrix = new THREE.Matrix4();
-        const rotation = new THREE.Euler(-Math.PI / 36, 0, 0);
-        const quaternion = new THREE.Quaternion().setFromEuler(rotation);
-
-        keyTransforms.forEach((transform, i) => {
-            // Tiny height/color differences keep the key field from reading as a
-            // perfectly manufactured grid. The spacebar gets a restrained warm
-            // gray tint to suggest handling wear while remaining one draw call.
-            const heightScale = 0.96 + ((i * 17) % 7) * 0.012;
-            matrix.compose(
-                new THREE.Vector3(transform.x, transform.y, transform.z),
-                quaternion,
-                new THREE.Vector3(transform.scaleX, heightScale, transform.scaleZ)
-            );
-            keycapInstances.setMatrixAt(i, matrix);
-            keycapInstances.setColorAt(i, new THREE.Color(
-                transform.label === '' ? 0xd8d5cc : 0xf0f0ee
-            ));
-        });
-
-        keycapInstances.instanceMatrix.needsUpdate = true;
-        keycapInstances.castShadow = true;
-        keycapInstances.receiveShadow = true;
-
-        // Legends are printed via a shared atlas sampled per instance, so the
-        // keyboard still renders in one draw call.
-        applyKeycapLegends(keycapInstances, keyTransforms.map((transform) => ({
-            label: transform.label,
-            aspect: transform.scaleX / transform.scaleZ
-        })));
-
-        group.add(keycapInstances);
-
-        // Single LED indicator strip
-        const ledGeometry = new THREE.BoxGeometry(0.12, 0.01, 0.03);
-        const ledMaterial = new THREE.MeshStandardMaterial({
-            color: 0x00ff00,
-            emissive: 0x00ff00,
-            emissiveIntensity: 0.8
-        });
-        const led = new THREE.Mesh(ledGeometry, ledMaterial);
-        led.position.set(offsets.leds.x - 0.86, offsets.leds.y, offsets.leds.z);
-        led.layers.enable(1); // Add to bloom layer
-        group.add(led);
-
-        // USB-C port
-        const portGeometry = new THREE.BoxGeometry(0.05, 0.02, 0.02);
-        const port = new THREE.Mesh(portGeometry, metalMaterial);
-        port.position.set(offsets.port.x, offsets.port.y, offsets.port.z);
-        group.add(port);
-
-        // Contact shadow for realistic grounding (Phase 3.1)
-        addContactShadow(group, 2.3, 1.0, -0.19);
-
-        applyOrigin(group, origin, true); // Static object
-        group.userData = { name: 'keyboard', label: 'Keyboard - My Skills' };
         return group;
     }
 
@@ -613,18 +400,24 @@ export class TechnologyFactory {
             const across = fingerPoint(z, Math.min(1, u + 0.0005)).sub(fingerPoint(z, Math.max(0, u - 0.0005)));
             return along.cross(across).normalize();
         };
-        const crossPoints = profile.getSpacedPoints(96);
-        const rows = 72;
+        const crossPoints = profile.getSpacedPoints(44);
+        const rows = 32;
         const ringSize = crossPoints.length;
         const vertices = [];
         const uvs = [];
         const indices = [];
         for (let i = 0; i <= rows; i++) {
             const z = THREE.MathUtils.lerp(-0.187, 0.187, i / rows);
+            const section = sectionAt(z);
+            const v = i / rows;
             for (let j = 0; j < ringSize; j++) {
-                const vertex = loftPoint(z, crossPoints[j]);
-                vertices.push(vertex.x, vertex.y, vertex.z);
-                uvs.push(j / (ringSize - 1), i / rows);
+                const crossPoint = crossPoints[j];
+                vertices.push(
+                    crossPoint.x * section.width,
+                    baseY + crossPoint.y * section.height,
+                    z
+                );
+                uvs.push(j / (ringSize - 1), v);
             }
         }
         for (let i = 0; i < rows; i++) {
@@ -651,8 +444,8 @@ export class TechnologyFactory {
         footprint.bezierCurveTo(0.126, 0.062, 0.117, -0.063, 0.090, -0.128);
         footprint.bezierCurveTo(0.067, -0.175, 0.029, -0.188, 0, -0.188);
         const baseGeometry = new THREE.ExtrudeGeometry(footprint, {
-            depth: 0.011, bevelEnabled: true, bevelSegments: 3,
-            bevelSize: 0.0018, bevelThickness: 0.0015, curveSegments: 24
+            depth: 0.011, bevelEnabled: true, bevelSegments: 2,
+            bevelSize: 0.0018, bevelThickness: 0.0015, curveSegments: 16
         });
         baseGeometry.rotateX(Math.PI / 2);
         const base = new THREE.Mesh(baseGeometry, new THREE.MeshStandardMaterial({ color: 0x16191d, roughness: 0.83 }));
@@ -662,11 +455,11 @@ export class TechnologyFactory {
 
         // Both clicks run lengthwise on the same outside face. The rounded
         // corners trim only the corners, preserving full, usable panel areas.
-        const makePanel = (startZ, endZ, startU, endU, material, lift) => {
+        const makePanelGeometry = (startZ, endZ, startU, endU, lift) => {
             const positions = [];
             const panelIndices = [];
-            const longitudinalSegments = 32;
-            const acrossSegments = 12;
+            const longitudinalSegments = 16;
+            const acrossSegments = 6;
             const cornerZ = Math.min(0.010, (endZ - startZ) / 4);
             const cornerU = Math.min(0.040, (endU - startU) / 4);
             for (let i = 0; i <= longitudinalSegments; i++) {
@@ -692,57 +485,69 @@ export class TechnologyFactory {
             geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
             geometry.setIndex(panelIndices);
             geometry.computeVertexNormals();
-            const panel = new THREE.Mesh(geometry, material);
-            panel.castShadow = panel.receiveShadow = true;
-            group.add(panel);
+            return geometry;
         };
         const clickMaterial = new THREE.MeshPhysicalMaterial({ color: 0x32373e, roughness: 0.53, metalness: 0.015, clearcoat: 0.08 });
-        makePanel(-0.149, 0.029, 0.035, 0.405, clickMaterial, 0.0014);
-        makePanel(-0.149, 0.029, 0.485, 0.935, clickMaterial, 0.0014);
+        const clickPanelGeometries = [
+            makePanelGeometry(-0.149, 0.029, 0.035, 0.405, 0.0014),
+            makePanelGeometry(-0.149, 0.029, 0.485, 0.935, 0.0014)
+        ];
+        const clickPanels = new THREE.Mesh(BufferGeometryUtils.mergeGeometries(clickPanelGeometries), clickMaterial);
+        clickPanelGeometries.forEach((g) => g.dispose());
+        clickPanels.castShadow = clickPanels.receiveShadow = true;
+        group.add(clickPanels);
+
+        const seamGeometries = [];
         for (const u of [0.018, 0.445, 0.951]) {
             const seamPoints = [];
-            for (let i = 0; i <= 40; i++) {
-                const z = THREE.MathUtils.lerp(-0.148, 0.030, i / 40);
+            for (let i = 0; i <= 20; i++) {
+                const z = THREE.MathUtils.lerp(-0.148, 0.030, i / 20);
                 seamPoints.push(fingerPoint(z, u).addScaledVector(fingerNormal(z, u), 0.0010));
             }
-            const seam = new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(seamPoints), 40, 0.0008, 5, false), seamMaterial);
-            seam.castShadow = seam.receiveShadow = true;
-            group.add(seam);
+            seamGeometries.push(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(seamPoints), 20, 0.0008, 4, false));
         }
         const rearSeamPoints = [];
-        for (let i = 0; i <= 32; i++) {
-            const u = THREE.MathUtils.lerp(0.018, 0.951, i / 32);
+        for (let i = 0; i <= 16; i++) {
+            const u = THREE.MathUtils.lerp(0.018, 0.951, i / 16);
             rearSeamPoints.push(fingerPoint(0.031, u).addScaledVector(fingerNormal(0.031, u), 0.0010));
         }
-        const rearSeam = new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(rearSeamPoints), 32, 0.0008, 5, false), seamMaterial);
-        rearSeam.castShadow = rearSeam.receiveShadow = true;
-        group.add(rearSeam);
+        seamGeometries.push(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(rearSeamPoints), 16, 0.0008, 4, false));
+        const mergedSeams = new THREE.Mesh(BufferGeometryUtils.mergeGeometries(seamGeometries), seamMaterial);
+        seamGeometries.forEach((g) => g.dispose());
+        mergedSeams.castShadow = false;
+        mergedSeams.receiveShadow = true;
+        group.add(mergedSeams);
 
         // The wheel axis follows the transverse face tangent. Only its rubber
         // crown emerges from the recessed slot in the shared button seam.
         const wheelZ = -0.087;
         const wheelU = 0.445;
-        makePanel(wheelZ - 0.029, wheelZ + 0.029, 0.409, 0.481, seamMaterial, 0.0020);
+        const wheelSlot = new THREE.Mesh(makePanelGeometry(wheelZ - 0.029, wheelZ + 0.029, 0.409, 0.481, 0.0020), seamMaterial);
+        wheelSlot.castShadow = false;
+        wheelSlot.receiveShadow = true;
+        group.add(wheelSlot);
         const wheelGroup = new THREE.Group();
         const wheelAxis = fingerPoint(wheelZ, wheelU + 0.001).sub(fingerPoint(wheelZ, wheelU - 0.001)).normalize();
         wheelGroup.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), wheelAxis);
         wheelGroup.position.copy(fingerPoint(wheelZ, wheelU).addScaledVector(fingerNormal(wheelZ, wheelU), -0.007));
         const tireMaterial = new THREE.MeshStandardMaterial({ color: 0x111418, roughness: 0.85 });
         const hubMaterial = new THREE.MeshStandardMaterial({ color: 0x6a7077, roughness: 0.38, metalness: 0.5 });
-        const wheel = new THREE.Mesh(new THREE.CylinderGeometry(0.020, 0.020, 0.013, 40), [tireMaterial, hubMaterial, hubMaterial]);
+        const wheel = new THREE.Mesh(new THREE.CylinderGeometry(0.020, 0.020, 0.013, 24), [tireMaterial, hubMaterial, hubMaterial]);
         wheel.castShadow = wheel.receiveShadow = true;
         wheelGroup.add(wheel);
         const treadGeometry = new THREE.BoxGeometry(0.0012, 0.014, 0.0012);
-        const tread = new THREE.InstancedMesh(treadGeometry, new THREE.MeshStandardMaterial({ color: 0x272c32, roughness: 0.9 }), 32);
+        const treadCount = 20;
+        const tread = new THREE.InstancedMesh(treadGeometry, new THREE.MeshStandardMaterial({ color: 0x272c32, roughness: 0.9 }), treadCount);
         const treadTransform = new THREE.Object3D();
-        for (let i = 0; i < 32; i++) {
-            const angle = i * Math.PI * 2 / 32;
+        for (let i = 0; i < treadCount; i++) {
+            const angle = i * Math.PI * 2 / treadCount;
             treadTransform.position.set(Math.sin(angle) * 0.0203, 0, Math.cos(angle) * 0.0203);
             treadTransform.rotation.y = angle;
             treadTransform.updateMatrix();
             tread.setMatrixAt(i, treadTransform.matrix);
         }
-        tread.castShadow = tread.receiveShadow = true;
+        tread.castShadow = false;
+        tread.receiveShadow = true;
         wheelGroup.add(tread);
         group.add(wheelGroup);
 
@@ -870,6 +675,8 @@ export class TechnologyFactory {
             return geometry;
         });
         const hinges = new THREE.Mesh(BufferGeometryUtils.mergeGeometries(hingeGeometries), darkAluminumMaterial);
+        hingeGeometries.forEach((g) => g.dispose());
+        hingeGeometry.dispose();
         hinges.castShadow = true;
         group.add(hinges);
 
@@ -888,18 +695,23 @@ export class TechnologyFactory {
         glassBorder.position.set(0, 0.49, 0.022);
         screenLid.add(glassBorder);
 
+        // Power-of-two texture dimensions halve VRAM while preserving crisp text
+        // via logical coordinate scaling.
+        const logicalW = 1440;
+        const logicalH = 900;
         const canvas = document.createElement('canvas');
-        canvas.width = 1440;
-        canvas.height = 900;
+        canvas.width = 1024;
+        canvas.height = 512;
         const ctx = canvas.getContext('2d');
         if (!ctx) throw new Error('Failed to get 2D context for laptop terminal');
+        ctx.scale(canvas.width / logicalW, canvas.height / logicalH);
 
         // Draw the complete terminal before creating the texture. This removes the
         // dark first-frame flash and keeps the visual source compact and reusable.
         ctx.fillStyle = '#0b0f14';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.fillRect(0, 0, logicalW, logicalH);
         ctx.fillStyle = '#20262f';
-        ctx.fillRect(0, 0, canvas.width, 62);
+        ctx.fillRect(0, 0, logicalW, 62);
         ['#ff5f57', '#febc2e', '#28c840'].forEach((color, index) => {
             ctx.fillStyle = color;
             ctx.beginPath();
@@ -909,7 +721,7 @@ export class TechnologyFactory {
         ctx.fillStyle = '#aeb7c4';
         ctx.font = '24px -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif';
         ctx.textAlign = 'center';
-        ctx.fillText('zsh — 80×24', canvas.width / 2, 39);
+        ctx.fillText('zsh — 80×24', logicalW / 2, 39);
         ctx.textAlign = 'left';
         ctx.font = '28px Menlo, Monaco, "Courier New", monospace';
         const terminalLines = [
@@ -945,13 +757,12 @@ export class TechnologyFactory {
         });
         const screen = new THREE.Mesh(new THREE.PlaneGeometry(1.55, 0.82), screenMaterial);
         screen.position.set(0, 0.49, 0.065);
-        screen.layers.enable(1);
         screenLid.add(screen);
 
         // Tiny camera dot inside the top bezel anchors the scale of the display.
         const cameraDot = new THREE.Mesh(
             new THREE.SphereGeometry(0.009, 10, 8),
-            new THREE.MeshPhysicalMaterial({ color: 0x090b0f, roughness: 0.18, metalness: 0.75 })
+            new THREE.MeshStandardMaterial({ color: 0x090b0f, roughness: 0.18, metalness: 0.75 })
         );
         cameraDot.position.set(0, 0.885, 0.07);
         screenLid.add(cameraDot);
@@ -1003,90 +814,6 @@ export class TechnologyFactory {
         }
 
         group.userData = { name: 'laptop', label: 'Laptop - Work Experience' };
-        return group;
-    }
-
-    createDigitalClock() {
-        const group = new THREE.Group();
-        const origin = this.origins.clock;
-
-        // Clock body - sleek rectangular box
-        const bodyGeometry = createBeveledBox(0.8, 0.4, 0.1, 0.012, 2);
-        const bodyMaterial = new THREE.MeshPhysicalMaterial({
-            color: 0x111111,
-            roughness: 0.28,
-            roughnessMap: createRoughnessVariationTexture(),
-            metalness: 0.45,
-            clearcoat: 0.25,
-            clearcoatRoughness: 0.2
-        });
-        const body = new THREE.Mesh(bodyGeometry, bodyMaterial);
-        body.position.y = 0.08; // Sit on desk surface
-        body.castShadow = true;
-        body.receiveShadow = true;
-        group.add(body);
-
-        // LED Screen
-        const canvas = document.createElement('canvas');
-        canvas.width = 512;
-        canvas.height = 256;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) throw new Error('Failed to get 2D context for clock canvas');
-
-        const texture = new THREE.CanvasTexture(canvas);
-        if (texture.colorSpace !== undefined) texture.colorSpace = THREE.SRGBColorSpace;
-        texture.colorSpace = THREE.SRGBColorSpace;
-
-        const screenGeometry = new THREE.PlaneGeometry(0.6, 0.3);
-        const screenMaterial = new THREE.MeshPhysicalMaterial({
-            map: texture,
-            color: 0xffffff,
-            emissive: 0xff2300,
-            emissiveMap: texture,
-            emissiveIntensity: 0.55,
-            roughness: 0.25,
-            clearcoat: 0.35,
-            clearcoatRoughness: 0.12,
-            metalness: 0.0
-        });
-        const screen = new THREE.Mesh(screenGeometry, screenMaterial);
-        screen.position.set(0, 0.15, 0.051); // Slightly in front of body
-        group.add(screen);
-
-        addContactShadow(group, 0.82, 0.28, -0.13);
-
-        // Time update function
-        let lastMinuteKey = -1;
-        const timeFormatter = new Intl.DateTimeFormat([], { hour: '2-digit', minute: '2-digit' });
-        
-        /** @returns {boolean} True when the clock face was actually redrawn. */
-        const updateTime = () => {
-            const nowMs = Date.now();
-            const minuteKey = Math.floor(nowMs / 60000);
-
-            if (minuteKey === lastMinuteKey) return false;
-            lastMinuteKey = minuteKey;
-            const timeString = timeFormatter.format(new Date(minuteKey * 60000));
-
-            ctx.fillStyle = '#050505';
-            ctx.fillRect(0, 0, canvas.width, canvas.height);
-            
-            ctx.shadowColor = '#ff0000';
-            ctx.shadowBlur = 20;
-            ctx.fillStyle = '#ff0000';
-            ctx.font = 'bold 100px monospace';
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'middle';
-            ctx.fillText(timeString, canvas.width / 2, canvas.height / 2 + 5);
-
-            texture.needsUpdate = true;
-            return true;
-        };
-
-        updateTime();
-
-        applyOrigin(group, origin);
-        group.userData = { name: 'clock', label: 'Digital Clock', updateTime };
         return group;
     }
 }

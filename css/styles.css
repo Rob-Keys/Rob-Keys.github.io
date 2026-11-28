@@ -165,10 +165,8 @@ body:not(.js-enabled) .semantic-portfolio {
     border: 1px solid rgba(255, 255, 255, 0.35);
     border-radius: 999px;
     color: #ffffff;
-    background: rgba(10, 12, 16, 0.82);
+    background: rgba(10, 12, 16, 0.9);
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);
-    backdrop-filter: blur(8px);
-    -webkit-backdrop-filter: blur(8px);
     top: max(18px, env(safe-area-inset-top));
     right: max(24px, env(safe-area-inset-right));
 }
@@ -436,14 +434,6 @@ body.no-webgl #look-around-hint {
     animation: loadingRise 0.9s cubic-bezier(0.22, 1, 0.36, 1) 0.6s both;
 }
 
-.loading-status::after {
-    content: '';
-    display: inline-block;
-    width: 1.2em;
-    text-align: left;
-    animation: loadingEllipsis 1.8s steps(4, jump-none) infinite;
-}
-
 @keyframes loadingRise {
     from {
         opacity: 0;
@@ -458,13 +448,6 @@ body.no-webgl #look-around-hint {
 @keyframes loadingSweep {
     0% { transform: translateX(-260%); }
     100% { transform: translateX(360%); }
-}
-
-@keyframes loadingEllipsis {
-    0% { content: ''; }
-    25% { content: '.'; }
-    50% { content: '..'; }
-    75%, 100% { content: '...'; }
 }
 
 /* === MOBILE LOOK-AROUND HINT === */
@@ -507,9 +490,7 @@ body.no-webgl #look-around-hint {
     padding: 10px 16px;
     border: 1px solid rgba(255, 255, 255, 0.14);
     border-radius: 999px;
-    background: rgba(10, 12, 16, 0.68);
-    backdrop-filter: blur(8px);
-    -webkit-backdrop-filter: blur(8px);
+    background: rgba(10, 12, 16, 0.84);
 }
 
 .look-around-arrow {

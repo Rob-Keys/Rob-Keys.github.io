@@ -187,29 +187,33 @@ export class DeskObjectFactory {
         });
 
         // Subtle paper lines and blue-black ink keep the pages legible at close zoom
-        // without turning the notebook into a flat UI card.
+        // without turning the notebook into a flat UI card. Power-of-two texture size
+        // halves VRAM while preserving crisp handwriting via logical scaling.
         const createPageTexture = (side) => {
+            const logicalW = 900;
+            const logicalH = 1240;
             const canvas = document.createElement('canvas');
-            canvas.width = 900;
-            canvas.height = 1240;
+            canvas.width = 512;
+            canvas.height = 1024;
             const ctx = canvas.getContext('2d');
             if (!ctx) throw new Error('Failed to get 2D context for notebook page');
+            ctx.scale(canvas.width / logicalW, canvas.height / logicalH);
 
-            const paper = ctx.createLinearGradient(0, 0, canvas.width, canvas.height);
+            const paper = ctx.createLinearGradient(0, 0, logicalW, logicalH);
             paper.addColorStop(0, '#faf6ea');
             paper.addColorStop(0.55, '#f3eddf');
             paper.addColorStop(1, '#e9e0cf');
             ctx.fillStyle = paper;
-            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            ctx.fillRect(0, 0, logicalW, logicalH);
 
             const topMargin = 150;
             const lineHeight = 78;
             ctx.strokeStyle = 'rgba(137, 171, 190, 0.46)';
             ctx.lineWidth = 2;
-            for (let y = topMargin; y < canvas.height - 24; y += lineHeight) {
+            for (let y = topMargin; y < logicalH - 24; y += lineHeight) {
                 ctx.beginPath();
                 ctx.moveTo(0, y);
-                ctx.lineTo(canvas.width, y);
+                ctx.lineTo(logicalW, y);
                 ctx.stroke();
             }
 
@@ -217,18 +221,18 @@ export class DeskObjectFactory {
             ctx.lineWidth = 3;
             ctx.beginPath();
             ctx.moveTo(112, 0);
-            ctx.lineTo(112, canvas.height);
+            ctx.lineTo(112, logicalH);
             ctx.stroke();
 
             // The fold-side shading is deliberately painted into the paper texture,
             // while the actual gutter remains real geometry and casts a shadow.
-            const foldX = side === 'left' ? canvas.width - 42 : 42;
+            const foldX = side === 'left' ? logicalW - 42 : 42;
             const foldGradient = ctx.createLinearGradient(foldX - 38, 0, foldX + 38, 0);
             foldGradient.addColorStop(0, 'rgba(85, 67, 48, 0)');
             foldGradient.addColorStop(0.5, 'rgba(85, 67, 48, 0.10)');
             foldGradient.addColorStop(1, 'rgba(255, 255, 255, 0)');
             ctx.fillStyle = foldGradient;
-            ctx.fillRect(foldX - 38, 0, 76, canvas.height);
+            ctx.fillRect(foldX - 38, 0, 76, logicalH);
 
             ctx.textBaseline = 'alphabetic';
             ctx.fillStyle = '#202f43';
@@ -303,16 +307,21 @@ export class DeskObjectFactory {
 
         const pageTextures = [createPageTexture('left'), createPageTexture('right')];
 
-        // Separate cover boards make the spread feel like a real bound book. The
-        // center cloth strip sits below the pages and remains visible in the gutter.
+        // Separate cover boards merged into a single draw call.
         const coverGeometry = createBeveledBox(coverWidth, 0.04, pageDepth + 0.08, 0.012, 3);
-        pageCenters.forEach((x) => {
-            const cover = new THREE.Mesh(coverGeometry, coverMaterial);
-            cover.position.set(x, coverY, 0);
-            cover.castShadow = true;
-            cover.receiveShadow = true;
-            group.add(cover);
+        const coverGeometries = pageCenters.map((x) => {
+            const g = coverGeometry.clone();
+            g.translate(x, coverY, 0);
+            return g;
         });
+        const mergedCovers = new THREE.Mesh(
+            BufferGeometryUtils.mergeGeometries(coverGeometries),
+            coverMaterial
+        );
+        coverGeometries.forEach((g) => g.dispose());
+        mergedCovers.castShadow = true;
+        mergedCovers.receiveShadow = true;
+        group.add(mergedCovers);
 
         const spine = new THREE.Mesh(
             createBeveledBox(gutter + 0.035, 0.052, pageDepth + 0.06, 0.014, 3),
@@ -323,25 +332,24 @@ export class DeskObjectFactory {
         spine.receiveShadow = true;
         group.add(spine);
 
+        // One solid page block per side (merged into one draw call) reproduces the
+        // exact silhouette of stacked sheets without hidden interior geometry.
         const pageGeometry = new THREE.BoxGeometry(pageWidth, pageThickness, pageDepth);
-        /** @type {THREE.BufferGeometry[][]} */
-        const stackGeometries = [[], []];
-        for (let i = 0; i < pageCount; i++) {
-            pageCenters.forEach((x, sideIndex) => {
-                const page = pageGeometry.clone();
-                page.translate(x, pageY + (i * pageStep), 0);
-                stackGeometries[sideIndex].push(page);
-            });
-        }
-        stackGeometries.forEach((geometries) => {
-            const pageStack = new THREE.Mesh(
-                BufferGeometryUtils.mergeGeometries(geometries),
-                plainPageMaterial
-            );
-            pageStack.castShadow = true;
-            pageStack.receiveShadow = true;
-            group.add(pageStack);
+        const pageStackHeight = (pageCount - 1) * pageStep + pageThickness;
+        const pageStackCenterY = pageY - pageThickness / 2 + pageStackHeight / 2;
+        const stackGeometries = pageCenters.map((x) => {
+            const g = new THREE.BoxGeometry(pageWidth, pageStackHeight, pageDepth);
+            g.translate(x, pageStackCenterY, 0);
+            return g;
         });
+        const pageStack = new THREE.Mesh(
+            BufferGeometryUtils.mergeGeometries(stackGeometries),
+            plainPageMaterial
+        );
+        stackGeometries.forEach((g) => g.dispose());
+        pageStack.castShadow = true;
+        pageStack.receiveShadow = true;
+        group.add(pageStack);
 
         pageCenters.forEach((x, sideIndex) => {
             const textMaterial = new THREE.MeshStandardMaterial({
@@ -373,17 +381,20 @@ export class DeskObjectFactory {
             normalScale: new THREE.Vector2(0.08, 0.08)
         });
         const pageBlockHeight = (topPageY - pageY) + pageThickness;
-        pageCenters.forEach((x) => {
+        const pageBlockGeometries = pageCenters.map((x) => {
             const outerEdge = x + Math.sign(x) * (pageWidth / 2 - 0.004);
-            const pageBlock = new THREE.Mesh(
-                new THREE.BoxGeometry(0.008, pageBlockHeight, pageDepth * 0.94),
-                pageEdgeMaterial
-            );
-            pageBlock.position.set(outerEdge, pageY + (pageBlockHeight / 2) - 0.002, 0);
-            pageBlock.castShadow = true;
-            pageBlock.receiveShadow = true;
-            group.add(pageBlock);
+            const g = new THREE.BoxGeometry(0.008, pageBlockHeight, pageDepth * 0.94);
+            g.translate(outerEdge, pageY + (pageBlockHeight / 2) - 0.002, 0);
+            return g;
         });
+        const mergedPageBlocks = new THREE.Mesh(
+            BufferGeometryUtils.mergeGeometries(pageBlockGeometries),
+            pageEdgeMaterial
+        );
+        pageBlockGeometries.forEach((g) => g.dispose());
+        mergedPageBlocks.castShadow = true;
+        mergedPageBlocks.receiveShadow = true;
+        group.add(mergedPageBlocks);
 
         // Paper-colored inner edges hide the hard box seam while preserving a dark
         // cloth reveal in the center, like a notebook opened on a desk.
@@ -427,7 +438,7 @@ export class DeskObjectFactory {
             new THREE.Vector2(cupBottomRadius + 0.008, bottomY + 0.066),
             new THREE.Vector2(cupBottomRadius - 0.006, bottomY + 0.042)
         ];
-        const cupGeometry = new THREE.LatheGeometry(cupProfile, 48);
+        const cupGeometry = new THREE.LatheGeometry(cupProfile, 28);
         const cupMaterial = new THREE.MeshPhysicalMaterial({
             color: 0xffffff,
             map: createCoffeeCupPaperTexture(),
@@ -437,8 +448,7 @@ export class DeskObjectFactory {
             normalScale: new THREE.Vector2(0.16, 0.16),
             metalness: 0.0,
             clearcoat: 0.04,
-            clearcoatRoughness: 0.38,
-            side: THREE.DoubleSide
+            clearcoatRoughness: 0.38
         });
         const cup = new THREE.Mesh(cupGeometry, cupMaterial);
         cup.castShadow = true;
@@ -455,7 +465,7 @@ export class DeskObjectFactory {
             sleeveTopRadius,
             sleeveBottomRadius,
             sleeveHeight,
-            48,
+            32,
             1,
             true
         );
@@ -468,7 +478,7 @@ export class DeskObjectFactory {
             const radius = Math.hypot(x, z);
             if (radius === 0) continue;
             const angle = Math.atan2(z, x);
-            const corrugation = 1 + 0.03 * Math.sin(angle * 24);
+            const corrugation = 1 + 0.03 * Math.sin(angle * 16);
             sleevePositions.setX(i, (x / radius) * radius * corrugation);
             sleevePositions.setZ(i, (z / radius) * radius * corrugation);
         }
@@ -488,8 +498,7 @@ export class DeskObjectFactory {
         sleeve.castShadow = true;
         group.add(sleeve);
 
-        // Rolled paper lip: the highlight makes the rim read as a folded edge
-        // instead of a mathematically sharp cylinder.
+        // Rolled paper lip and base rim merged into one draw call.
         const rimMaterial = new THREE.MeshPhysicalMaterial({
             color: 0xf3eee4,
             roughness: 0.5,
@@ -498,23 +507,17 @@ export class DeskObjectFactory {
             clearcoat: 0.12,
             clearcoatRoughness: 0.24
         });
-        const rim = new THREE.Mesh(
-            new THREE.TorusGeometry(cupTopRadius - wallThickness / 2, 0.011, 10, 48),
-            rimMaterial
-        );
-        rim.rotation.x = Math.PI / 2;
-        rim.position.y = topY - 0.004;
-        rim.castShadow = true;
-        group.add(rim);
-
-        const baseRim = new THREE.Mesh(
-            new THREE.TorusGeometry(cupBottomRadius - 0.004, 0.009, 8, 40),
-            rimMaterial
-        );
-        baseRim.rotation.x = Math.PI / 2;
-        baseRim.position.y = bottomY + 0.014;
-        baseRim.castShadow = true;
-        group.add(baseRim);
+        const topRimGeo = new THREE.TorusGeometry(cupTopRadius - wallThickness / 2, 0.011, 8, 28);
+        topRimGeo.rotateX(Math.PI / 2);
+        topRimGeo.translate(0, topY - 0.004, 0);
+        const baseRimGeo = new THREE.TorusGeometry(cupBottomRadius - 0.004, 0.009, 6, 24);
+        baseRimGeo.rotateX(Math.PI / 2);
+        baseRimGeo.translate(0, bottomY + 0.014, 0);
+        const rims = new THREE.Mesh(BufferGeometryUtils.mergeGeometries([topRimGeo, baseRimGeo]), rimMaterial);
+        topRimGeo.dispose();
+        baseRimGeo.dispose();
+        rims.castShadow = true;
+        group.add(rims);
 
         const coffeeLevel = topY - 0.076;
         const coffeeRadius = cupTopRadius - wallThickness - 0.008;
@@ -527,14 +530,13 @@ export class DeskObjectFactory {
         ];
         // A very shallow domed surface avoids the dead-flat look of a disc while
         // keeping the liquid fully opaque and inexpensive to render.
-        const coffeeGeometry = new THREE.LatheGeometry(coffeeProfile, 40);
+        const coffeeGeometry = new THREE.LatheGeometry(coffeeProfile, 24);
         const coffeeMaterial = new THREE.MeshPhysicalMaterial({
             color: 0x160603,
             roughness: 0.26,
             metalness: 0.0,
             clearcoat: 0.38,
-            clearcoatRoughness: 0.12,
-            side: THREE.DoubleSide
+            clearcoatRoughness: 0.12
         });
         const coffee = new THREE.Mesh(coffeeGeometry, coffeeMaterial);
         coffee.castShadow = true;
@@ -549,7 +551,7 @@ export class DeskObjectFactory {
             clearcoatRoughness: 0.08
         });
         const meniscus = new THREE.Mesh(
-            new THREE.TorusGeometry(coffeeRadius * 0.89, 0.006, 8, 40),
+            new THREE.TorusGeometry(coffeeRadius * 0.89, 0.006, 6, 24),
             cremaMaterial
         );
         meniscus.rotation.x = Math.PI / 2;
@@ -559,7 +561,7 @@ export class DeskObjectFactory {
         const sleeveEdgeMaterial = new THREE.MeshStandardMaterial({ color: 0x754522, roughness: 0.98 });
         const sleeveEdgeGeometries = [];
         for (const y of [sleeveY - sleeveHeight / 2 + 0.006, sleeveY + sleeveHeight / 2 - 0.006]) {
-            const edgeGeometry = new THREE.TorusGeometry(radiusAt(y) + 0.015, 0.005, 6, 48);
+            const edgeGeometry = new THREE.TorusGeometry(radiusAt(y) + 0.015, 0.005, 6, 28);
             edgeGeometry.rotateX(Math.PI / 2);
             edgeGeometry.translate(0, y, 0);
             sleeveEdgeGeometries.push(edgeGeometry);
@@ -568,6 +570,7 @@ export class DeskObjectFactory {
             BufferGeometryUtils.mergeGeometries(sleeveEdgeGeometries),
             sleeveEdgeMaterial
         );
+        sleeveEdgeGeometries.forEach((g) => g.dispose());
         sleeveEdges.castShadow = true;
         group.add(sleeveEdges);
 
@@ -683,77 +686,63 @@ export class DeskObjectFactory {
             metalness: 0.02
         });
 
-        const createRodBetween = (start, end, radius, material, segments = 12) => {
+        const createRodGeometryBetween = (start, end, radius, segments = 12) => {
             const direction = new THREE.Vector3().subVectors(end, start);
-            const rod = new THREE.Mesh(
-                new THREE.CylinderGeometry(radius, radius * 1.08, direction.length(), segments),
-                material
-            );
-            rod.position.copy(start).add(end).multiplyScalar(0.5);
-            rod.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), direction.normalize());
-            rod.castShadow = true;
-            rod.receiveShadow = true;
-            return rod;
+            const rodGeo = new THREE.CylinderGeometry(radius, radius * 1.08, direction.length(), segments);
+            const quat = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), direction.normalize());
+            const pos = new THREE.Vector3().copy(start).add(end).multiplyScalar(0.5);
+            const mat = new THREE.Matrix4().compose(pos, quat, new THREE.Vector3(1, 1, 1));
+            rodGeo.applyMatrix4(mat);
+            return rodGeo;
         };
 
         // Weighted base with a slightly splayed underside and a small rubber foot.
-        const baseGeometry = new THREE.CylinderGeometry(0.33, 0.39, 0.10, 32);
+        const baseGeometry = new THREE.CylinderGeometry(0.33, 0.39, 0.10, 24);
         const base = new THREE.Mesh(baseGeometry, metalMaterial);
         base.position.set(0, -0.14, 0);
         base.castShadow = true;
         base.receiveShadow = true;
         group.add(base);
 
-        const baseTop = new THREE.Mesh(
-            new THREE.CylinderGeometry(0.27, 0.30, 0.025, 32),
-            chromeMaterial
-        );
-        baseTop.position.y = -0.075;
-        baseTop.castShadow = true;
-        group.add(baseTop);
-
-        const foot = new THREE.Mesh(new THREE.CylinderGeometry(0.29, 0.31, 0.018, 32), rubberMaterial);
-        foot.position.y = -0.195;
-        foot.castShadow = true;
-        group.add(foot);
-
-        // Vertical post and the first pivot.
+        // Merge all static chrome hardware (base ring, stem, 3 joints, 2 arms) into one draw call.
         const stemHeight = 0.56;
-        const stemGeometry = new THREE.CylinderGeometry(0.041, 0.052, stemHeight, 16);
-        const stem = new THREE.Mesh(stemGeometry, chromeMaterial);
-        stem.position.set(0, -0.055 + stemHeight / 2, 0);
-        stem.castShadow = true;
-        group.add(stem);
-
-        const jointGeometry = new THREE.SphereGeometry(0.066, 18, 12);
-        const joint = new THREE.Mesh(jointGeometry, chromeMaterial);
         const jointY = -0.055 + stemHeight;
-        joint.position.set(0, jointY, 0);
-        joint.castShadow = true;
-        group.add(joint);
-
-        // Two-piece arm with a real elbow. The second member is shorter and more
-        // nearly horizontal, which avoids the toy-like single diagonal rod.
         const elbow = new THREE.Vector3(0.06, 0.78, 0.31);
         const headPivot = new THREE.Vector3(0.20, 0.93, 0.57);
-        group.add(createRodBetween(new THREE.Vector3(0, jointY, 0), elbow, 0.031, chromeMaterial));
-        group.add(createRodBetween(elbow, headPivot, 0.029, chromeMaterial));
 
-        const elbowJoint = new THREE.Mesh(new THREE.SphereGeometry(0.058, 16, 12), chromeMaterial);
-        elbowJoint.position.copy(elbow);
-        elbowJoint.castShadow = true;
-        group.add(elbowJoint);
+        const baseTopGeo = new THREE.CylinderGeometry(0.27, 0.30, 0.025, 24);
+        baseTopGeo.translate(0, -0.075, 0);
+        const stemGeo = new THREE.CylinderGeometry(0.041, 0.052, stemHeight, 14);
+        stemGeo.translate(0, -0.055 + stemHeight / 2, 0);
+        const jointGeo = new THREE.SphereGeometry(0.066, 14, 10);
+        jointGeo.translate(0, jointY, 0);
+        const elbowJointGeo = new THREE.SphereGeometry(0.058, 12, 10);
+        elbowJointGeo.translate(elbow.x, elbow.y, elbow.z);
+        const headJointGeo = new THREE.SphereGeometry(0.052, 12, 10);
+        headJointGeo.translate(headPivot.x, headPivot.y, headPivot.z);
 
-        const headJoint = new THREE.Mesh(new THREE.SphereGeometry(0.052, 16, 12), chromeMaterial);
-        headJoint.position.copy(headPivot);
-        headJoint.castShadow = true;
-        group.add(headJoint);
+        const chromeGeometries = [
+            baseTopGeo,
+            stemGeo,
+            jointGeo,
+            createRodGeometryBetween(new THREE.Vector3(0, jointY, 0), elbow, 0.031),
+            createRodGeometryBetween(elbow, headPivot, 0.029),
+            elbowJointGeo,
+            headJointGeo
+        ];
+        const mergedChrome = new THREE.Mesh(
+            BufferGeometryUtils.mergeGeometries(chromeGeometries),
+            chromeMaterial
+        );
+        chromeGeometries.forEach((g) => g.dispose());
+        mergedChrome.castShadow = true;
+        mergedChrome.receiveShadow = true;
+        group.add(mergedChrome);
 
         // Lamp head assembly positioned at neck end
         const headGroup = new THREE.Group();
 
-        // Enamelled bell shade. A separate inner cone and rolled rim provide the
-        // visual thickness that the old single-sided cone was missing.
+        // Enamelled bell shade + rolled rim merged into one draw call.
         const shadeHeight = 0.27;
         const shadeRadius = 0.225;
         const shadeMaterial = new THREE.MeshPhysicalMaterial({
@@ -764,26 +753,23 @@ export class DeskObjectFactory {
             clearcoatRoughness: 0.18,
             side: THREE.DoubleSide
         });
+        const shadeGeo = new THREE.ConeGeometry(shadeRadius, shadeHeight, 24, 1, true);
+        const rimGeo = new THREE.TorusGeometry(shadeRadius * 0.965, 0.022, 8, 24);
+        rimGeo.rotateX(Math.PI / 2);
+        rimGeo.translate(0, -shadeHeight / 2, 0);
         const shade = new THREE.Mesh(
-            new THREE.ConeGeometry(shadeRadius, shadeHeight, 32, 1, true),
+            BufferGeometryUtils.mergeGeometries([shadeGeo, rimGeo]),
             shadeMaterial
         );
+        shadeGeo.dispose();
+        rimGeo.dispose();
         shade.castShadow = true;
         shade.receiveShadow = true;
         headGroup.add(shade);
 
-        const rim = new THREE.Mesh(
-            new THREE.TorusGeometry(shadeRadius * 0.965, 0.022, 8, 32),
-            shadeMaterial
-        );
-        rim.rotation.x = Math.PI / 2;
-        rim.position.y = -shadeHeight / 2;
-        rim.castShadow = true;
-        headGroup.add(rim);
-
         // Warm, slightly matte reflector so the bulb reads as a real lamp rather
         // than a bright floating sphere.
-        const innerShadeGeometry = new THREE.ConeGeometry(0.198, 0.245, 32, 1, true);
+        const innerShadeGeometry = new THREE.ConeGeometry(0.198, 0.245, 24, 1, true);
         const innerShadeMaterial = new THREE.MeshStandardMaterial({
             color: 0xd9c39b,
             roughness: 0.23,
@@ -797,7 +783,7 @@ export class DeskObjectFactory {
 
         // Ceramic socket and a frosted globe mounted in the narrow end.
         const socket = new THREE.Mesh(
-            new THREE.CylinderGeometry(0.048, 0.058, 0.075, 16),
+            new THREE.CylinderGeometry(0.048, 0.058, 0.075, 14),
             rubberMaterial
         );
         socket.position.y = shadeHeight * 0.42;
@@ -805,7 +791,7 @@ export class DeskObjectFactory {
         headGroup.add(socket);
 
         const bulbY = shadeHeight * 0.13;
-        const bulbGeometry = new THREE.SphereGeometry(0.065, 20, 14);
+        const bulbGeometry = new THREE.SphereGeometry(0.065, 16, 12);
         const bulbMaterial = new THREE.MeshStandardMaterial({
             color: 0xfff4cf,
             emissive: 0xff9b32,
@@ -817,11 +803,10 @@ export class DeskObjectFactory {
         });
         const bulb = new THREE.Mesh(bulbGeometry, bulbMaterial);
         bulb.position.set(0, bulbY, 0);
-        bulb.layers.enable(1); // Add to bloom layer
         headGroup.add(bulb);
 
         // Small emissive core adds a restrained glow without a second shadow map.
-        const glowGeometry = new THREE.SphereGeometry(0.082, 16, 12);
+        const glowGeometry = new THREE.SphereGeometry(0.082, 12, 10);
         const glowMaterial = new THREE.MeshBasicMaterial({
             color: 0xffb84d,
             transparent: true,
@@ -830,7 +815,6 @@ export class DeskObjectFactory {
         });
         const glow = new THREE.Mesh(glowGeometry, glowMaterial);
         glow.position.set(0, bulbY, 0);
-        glow.layers.enable(1);
         headGroup.add(glow);
 
         // The open face points toward the notebook: down, forward, and just left.
@@ -839,20 +823,24 @@ export class DeskObjectFactory {
         headGroup.rotation.z = -0.36;
         group.add(headGroup);
 
-        // A thin rubber power lead trails behind the base and rests just above the
-        // desktop, giving the silhouette a believable end point.
+        // Merge base rubber foot and trailing power cable into one draw call.
+        const footGeo = new THREE.CylinderGeometry(0.29, 0.31, 0.018, 24);
+        footGeo.translate(0, -0.195, 0);
         const cableCurve = new THREE.CatmullRomCurve3([
             new THREE.Vector3(-0.18, -0.188, -0.12),
             new THREE.Vector3(-0.28, -0.184, -0.22),
             new THREE.Vector3(-0.24, -0.18, -0.38),
             new THREE.Vector3(-0.16, -0.176, -0.49)
         ]);
-        const cable = new THREE.Mesh(
-            new THREE.TubeGeometry(cableCurve, 12, 0.012, 6, false),
+        const cableGeo = new THREE.TubeGeometry(cableCurve, 12, 0.012, 6, false);
+        const mergedRubber = new THREE.Mesh(
+            BufferGeometryUtils.mergeGeometries([footGeo, cableGeo]),
             rubberMaterial
         );
-        cable.castShadow = true;
-        group.add(cable);
+        footGeo.dispose();
+        cableGeo.dispose();
+        mergedRubber.castShadow = true;
+        group.add(mergedRubber);
 
         // Raised rocker switch, placed where a hand can actually reach it.
         const switchMaterial = new THREE.MeshStandardMaterial({

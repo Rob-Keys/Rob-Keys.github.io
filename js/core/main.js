@@ -18,9 +18,11 @@ import { createPerfMonitor, isMobileDevice } from '../systems/utils.js';
 // dust drift, film grain, and coffee steam are the only things moving, and
 // none of them need display-refresh-rate updates to read as continuous.
 const INTERACTION_TIMEOUT_MS = 500; // How long to keep rendering at full rate after the last change.
-const IDLE_FRAME_INTERVAL_MS = 1000 / 30; // Cadence for ambient-only frames once idle.
+const IDLE_FRAME_INTERVAL_MS = 1000 / 30; // Cadence for ambient-only frames once idle on high tier.
+const IDLE_LOWER_TIER_FRAME_INTERVAL_MS = 1000 / 15; // Lower idle cadence when dust & grain are disabled.
 const DEEP_IDLE_TIMEOUT_MS = 60000; // Tab-visible but unattended for about a minute.
-const DEEP_IDLE_FRAME_INTERVAL_MS = 1000 / 10; // Preserve motion while reducing battery/thermals.
+const DEEP_IDLE_FRAME_INTERVAL_MS = 1000 / 10; // Preserve motion while reducing battery/thermals on high tier.
+const DEEP_IDLE_SLEEP_INTERVAL_MS = 60000; // Day/night lighting check cadence when ambient effects pause.
 
 // Adaptive quality tuning (Phase 6). Measures actual render() cost -- not the
 // idle-throttled frame cadence above, which is deliberately slow and would
@@ -182,29 +184,23 @@ class Portfolio3D {
 
         // Diploma frame + vinyl cover art (Phase 5.3): behind the initial camera,
         // so their loads start now instead of gating the reveal above.
-        this.objectFactory.loadDeferredTextures();
+        this.objectFactory.loadDeferredTextures(() => this.requestRender());
 
-        // Build hint-glow outlines after the deferred texture setup so world
-        // matrices are final.
+        // Build hint-glow outlines once scene transforms are final.
         // This outline is ordinary scene geometry, so it does not need a separate
         // post-processing pass or asynchronous effect bundle.
         this.interactionManager.initHintOutline(interactiveObjects);
 
-        // Warm-up render (Phase 5.4): the hint-outline meshes above and the deferred
-        // diploma/vinyl materials above didn't exist (or didn't have a map yet) at the
-        // first forced render, so each needs its own shader variant compiled. Paying
-        // that cost here — still inside init(), before animate() starts — means it
-        // never lands on a frame the user is watching for a reaction to their input.
-        this.sceneManager?.render();
-
-        // Start the unattended timer after the reveal/warm-up work, rather than
+        // Start the unattended timer after the reveal work, rather than
         // treating startup as a 60-second-old idle session.
         this._lastInteractionTime = performance.now();
         this.markPortfolioReady();
         // Environment reflections refine the scene but are not needed for its
-        // first frame. Start the HDR request after reveal so it cannot compete
-        // with startup code or the textures needed by objects in view.
-        this.sceneManager?.lightingSystem?.loadEnvironmentMap();
+        // first frame. Skip on the low quality tier; start after reveal otherwise
+        // so the HDR request cannot compete with critical-path assets.
+        if (this.sceneManager.qualityTier !== 'low') {
+            this.sceneManager.lightingSystem?.loadEnvironmentMap(() => this.requestRender());
+        }
 
         if (this._perfEnabled && this.sceneManager.renderer) {
             this._perfUpdate = createPerfMonitor(this.sceneManager.renderer);
@@ -351,9 +347,12 @@ class Portfolio3D {
         const idleDuration = now - this._lastInteractionTime;
         const interacting = idleDuration < INTERACTION_TIMEOUT_MS;
         const deepIdle = idleDuration >= DEEP_IDLE_TIMEOUT_MS;
+        const isHighTier = (this.sceneManager?.qualityTier ?? 'high') === 'high';
+        const idleInterval = isHighTier ? IDLE_FRAME_INTERVAL_MS : IDLE_LOWER_TIER_FRAME_INTERVAL_MS;
+        const deepIdleInterval = isHighTier ? DEEP_IDLE_FRAME_INTERVAL_MS : DEEP_IDLE_SLEEP_INTERVAL_MS;
         const frameInterval = this.reducedMotion
             ? Math.max(1, 60000 - (Date.now() % 60000))
-            : interacting ? 0 : deepIdle ? DEEP_IDLE_FRAME_INTERVAL_MS : IDLE_FRAME_INTERVAL_MS;
+            : interacting ? 0 : deepIdle ? deepIdleInterval : idleInterval;
 
         if (!this._qualityEvalDone && this._hasUserActivity && interacting && loopInterval > 0 && loopInterval < 1000) {
             this._qualityFrameIntervals.push(loopInterval);
@@ -383,9 +382,9 @@ class Portfolio3D {
         if (idleDuration >= INTERACTION_TIMEOUT_MS && this._animationLoopActive) {
             this.sceneManager?.renderer?.setAnimationLoop(null);
             this._animationLoopActive = false;
-            this.scheduleAmbientFrame(frameInterval || IDLE_FRAME_INTERVAL_MS);
+            this.scheduleAmbientFrame(frameInterval || idleInterval);
         } else if (!this._animationLoopActive && !document.hidden) {
-            this.scheduleAmbientFrame(frameInterval || IDLE_FRAME_INTERVAL_MS);
+            this.scheduleAmbientFrame(frameInterval || idleInterval);
         }
     }
 
@@ -459,10 +458,6 @@ class Portfolio3D {
 }
 
 export async function startPortfolio() {
-    // Give the browser two compositor opportunities to commit the opaque boot
-    // screen before WebGL setup starts competing for the main thread/GPU.
-    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-
     const portfolio = new Portfolio3D();
     const toggle = document.getElementById('accessibility-toggle');
     window._portfolio = portfolio;

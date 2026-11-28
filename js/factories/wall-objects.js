@@ -6,14 +6,18 @@
 
 import * as THREE from 'three/webgpu';
 import * as BufferGeometryUtils from 'three/addons/utils/BufferGeometryUtils.js';
-import { applyOrigin, createBeveledBox } from '../systems/utils.js';
+import { applyOrigin, createBeveledBox, isMobileDevice } from '../systems/utils.js';
 import { OBJECT_ORIGINS } from '../config/config.js';
 
 export class WallObjectFactory {
-    constructor() {
+    /**
+     * @param {import('./furniture.js').FurnitureFactory | null} [furnitureFactory]
+     */
+    constructor(furnitureFactory = null) {
+        this._furnitureFactory = furnitureFactory;
         // Wall art sits behind the initial camera, so its image loads stay off the
         // shared loadingManager and start after the loading screen is gone.
-        /** @type {{ material: THREE.MeshStandardMaterial, path: string, repeat?: { x: number, y: number } }[]} */
+        /** @type {{ material: THREE.MeshStandardMaterial, path: string, repeat?: { x: number, y: number }, shareFromFurniture?: boolean }[]} */
         this._deferredTextures = [];
         this._deferredTexturesLoaded = false;
 
@@ -45,7 +49,8 @@ export class WallObjectFactory {
         this._deferredTextures.push({
             material: frameMaterial,
             path: 'assets/textures/wood_table_worn_diff_4k_1k.webp',
-            repeat: { x: 2, y: 1 }
+            repeat: { x: 2, y: 1 },
+            shareFromFurniture: true
         });
         const frame = new THREE.Mesh(frameGeometry, frameMaterial);
         frame.castShadow = true;
@@ -130,6 +135,8 @@ export class WallObjectFactory {
             BufferGeometryUtils.mergeGeometries(brassGeometries),
             brassMaterial
         );
+        brassGeometries.forEach((g) => g.dispose());
+        armGeometry.dispose();
         mergedBrass.castShadow = true;
         lightGroup.add(mergedBrass);
 
@@ -137,16 +144,14 @@ export class WallObjectFactory {
         lightGroup.position.set(0, 0.55, 0);
         group.add(lightGroup);
 
-        // The actual light source - a narrow SpotLight washing the diploma. This used
-        // to be a RectAreaLight, the most expensive light type to evaluate per
-        // fragment in a forward renderer; on a flat wall/frame at this distance the
-        // wash reads nearly identically as a tight spot cone, at a fraction of the
-        // cost. `target` is the cert mesh itself --
-        // already in the scene graph as a child of this group -- so the spotlight
-        // stays aimed correctly without any post-render finalization step.
+        // The actual light source - a narrow SpotLight washing the diploma. Kept
+        // active on high tier only so lower tiers & mobile skip an extra per-fragment
+        // spotlight across the room.
         const artLight = new THREE.SpotLight(0xffeebb, 2.4, 1.8, Math.PI / 2.8, 0.9, 1);
         artLight.position.set(0, 0.55 + 0.05, 0.22);
         artLight.target = cert; // cert is already a child of `group`, added above
+        artLight.userData.isSecondaryAccentLight = true;
+        artLight.visible = !isMobileDevice();
         group.add(artLight);
 
         applyOrigin(group, origin, true); // Static object
@@ -190,15 +195,12 @@ export class WallObjectFactory {
             { path: 'assets/images/olivia_dean.webp', position: { x: spacing/2, y: -spacing/2 } } // Bottom right
         ];
 
-        // Sleeve edge/back material is shared by all four covers. The front print
-        // is deliberately a separate mesh: ExtrudeGeometry's cap UVs are not
-        // stable enough for album art, while Plane/box UVs stay crisp and square.
-        const sleeveMaterial = new THREE.MeshPhysicalMaterial({
+        // Sleeve edge/back material is shared by all four covers. Standard PBR
+        // avoids the clearcoat shader overhead on matte cardboard sleeves.
+        const sleeveMaterial = new THREE.MeshStandardMaterial({
             color: 0x171719,
             roughness: 0.82,
             metalness: 0.0,
-            clearcoat: 0.06,
-            clearcoatRoughness: 0.72,
             envMapIntensity: 0.28
         });
         const paperEdgeMaterial = new THREE.MeshStandardMaterial({
@@ -207,28 +209,28 @@ export class WallObjectFactory {
             metalness: 0.0
         });
 
-        // Create each album cover. The tiny paper edge remains visible around the
-        // art so the image reads as a printed insert rather than a lit decal.
-        albumImages.forEach((album) => {
-            const cover = new THREE.Mesh(coverGeometry, sleeveMaterial);
-            cover.position.set(album.position.x, album.position.y, coverBackOffset + coverDepth / 2);
-            cover.castShadow = true;
-            cover.receiveShadow = true;
-            group.add(cover);
+        // Merge the 4 identical cardboard sleeves and 4 paper edges into 1 draw call each.
+        /** @type {THREE.BufferGeometry[]} */
+        const coverGeometries = [];
+        /** @type {THREE.BufferGeometry[]} */
+        const paperEdgeGeometries = [];
 
-            const paperEdge = new THREE.Mesh(paperEdgeGeometry, paperEdgeMaterial);
-            paperEdge.position.set(album.position.x, album.position.y, printZ - 0.002);
-            paperEdge.castShadow = false;
-            paperEdge.receiveShadow = true;
-            group.add(paperEdge);
+        albumImages.forEach((album) => {
+            const cg = coverGeometry.clone();
+            cg.translate(album.position.x, album.position.y, coverBackOffset + coverDepth / 2);
+            coverGeometries.push(cg);
+
+            const pg = paperEdgeGeometry.clone();
+            pg.translate(album.position.x, album.position.y, printZ - 0.002);
+            paperEdgeGeometries.push(pg);
 
             const coverArtMaterial = new THREE.MeshPhysicalMaterial({
                 color: 0xffffff,
                 roughness: 0.2,
-                metalness: 0.0
+                metalness: 0.0,
+                clearcoat: 0.12,
+                clearcoatRoughness: 0.32
             });
-            coverArtMaterial.clearcoat = 0.12;
-            coverArtMaterial.clearcoatRoughness = 0.32;
             this._deferredTextures.push({ material: coverArtMaterial, path: album.path });
 
             const coverArt = new THREE.Mesh(printGeometry, coverArtMaterial);
@@ -238,6 +240,24 @@ export class WallObjectFactory {
             coverArt.renderOrder = 1;
             group.add(coverArt);
         });
+
+        const mergedCovers = new THREE.Mesh(
+            BufferGeometryUtils.mergeGeometries(coverGeometries),
+            sleeveMaterial
+        );
+        coverGeometries.forEach((g) => g.dispose());
+        mergedCovers.castShadow = true;
+        mergedCovers.receiveShadow = true;
+        group.add(mergedCovers);
+
+        const mergedPaperEdges = new THREE.Mesh(
+            BufferGeometryUtils.mergeGeometries(paperEdgeGeometries),
+            paperEdgeMaterial
+        );
+        paperEdgeGeometries.forEach((g) => g.dispose());
+        mergedPaperEdges.castShadow = false;
+        mergedPaperEdges.receiveShadow = true;
+        group.add(mergedPaperEdges);
 
         group.scale.set(4, 4, 4); // Must set scale before freezing matrix
         applyOrigin(group, origin, true); // Static object
@@ -249,12 +269,32 @@ export class WallObjectFactory {
     /**
      * Load deferred wall-art images after the initial reveal. Textures pop in
      * individually as each request resolves without blocking the critical path.
+     * @param {(() => void) | null} [onTextureLoaded]
      */
-    loadDeferredTextures() {
+    loadDeferredTextures(onTextureLoaded = null) {
         if (this._deferredTexturesLoaded) return;
         this._deferredTexturesLoaded = true;
         const textureLoader = new THREE.TextureLoader();
-        for (const { material, path, repeat } of this._deferredTextures) {
+        for (const { material, path, repeat, shareFromFurniture } of this._deferredTextures) {
+            if (shareFromFurniture && this._furnitureFactory) {
+                this._furnitureFactory.getSharedTexture(path, true).then((shared) => {
+                    const cloned = shared.clone();
+                    cloned.colorSpace = THREE.SRGBColorSpace;
+                    cloned.anisotropy = 8;
+                    if (repeat) {
+                        cloned.wrapS = THREE.RepeatWrapping;
+                        cloned.wrapT = THREE.RepeatWrapping;
+                        cloned.repeat.set(repeat.x, repeat.y);
+                    }
+                    cloned.needsUpdate = true;
+                    material.map = cloned;
+                    material.needsUpdate = true;
+                    onTextureLoaded?.();
+                }).catch(() => {
+                    // Keep base wood color fallback if the shared load failed.
+                });
+                continue;
+            }
             textureLoader.load(path, (texture) => {
                 texture.colorSpace = THREE.SRGBColorSpace;
                 texture.anisotropy = 8;
@@ -265,6 +305,7 @@ export class WallObjectFactory {
                 }
                 material.map = texture;
                 material.needsUpdate = true;
+                onTextureLoaded?.();
             });
         }
     }

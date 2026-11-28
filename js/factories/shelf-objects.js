@@ -17,39 +17,40 @@ import {
 import { OBJECT_ORIGINS } from '../config/config.js';
 
 /**
- * Render a book spine label onto a canvas: title text along the spine,
- * a thin rule, and a small author line. Real spines use small, varied
- * typography rather than a single uniform font/size -- that uniformity is
- * the tell that separates props from real books (Phase 5.2).
- * @param {string} title
- * @param {string} author
- * @param {string} font - CSS font-family for the title.
+ * Pack all book spine labels into a single 512×512 canvas atlas (8 vertical
+ * strips of 64×512) so every spine renders in one draw call with one texture.
+ * @param {{ title: string, author: string, font: string }[]} books
  * @param {string} textColor
- * @returns {THREE.CanvasTexture}
+ * @returns {{ texture: THREE.CanvasTexture, slotCount: number }}
  */
-function createBookSpineTexture(title, author, font, textColor) {
-    const width = 64;
-    const height = 512;
-    const { texture } = createCanvasTexture(width, height, (ctx) => {
-        ctx.clearRect(0, 0, width, height);
-        ctx.translate(width / 2, height / 2);
-        ctx.rotate(Math.PI / 2);
-        ctx.translate(-height / 2, -width / 2);
+function createBookSpineAtlas(books, textColor) {
+    const slotWidth = 64;
+    const slotHeight = 512;
+    const slotCount = 8; // Next power-of-two >= books.length -> 512×512 atlas
+    const atlasWidth = slotWidth * slotCount;
+    const { texture } = createCanvasTexture(atlasWidth, slotHeight, (ctx) => {
+        ctx.clearRect(0, 0, atlasWidth, slotHeight);
+        books.forEach((book, index) => {
+            ctx.save();
+            ctx.translate(index * slotWidth + slotWidth / 2, slotHeight / 2);
+            ctx.rotate(Math.PI / 2);
+            ctx.translate(-slotHeight / 2, -slotWidth / 2);
 
-        ctx.fillStyle = textColor;
-        ctx.textBaseline = 'middle';
+            ctx.fillStyle = textColor;
+            ctx.textBaseline = 'middle';
 
-        ctx.font = `bold 26px ${font}`;
-        ctx.fillText(title, 18, width * 0.38, height - 36);
+            ctx.font = `bold 26px ${book.font}`;
+            ctx.fillText(book.title, 18, slotWidth * 0.38, slotHeight - 36);
 
-        ctx.font = `italic 16px ${font}`;
-        ctx.globalAlpha = 0.75;
-        ctx.fillText(author, 18, width * 0.72, height - 36);
-        ctx.globalAlpha = 1;
+            ctx.font = `italic 16px ${book.font}`;
+            ctx.globalAlpha = 0.75;
+            ctx.fillText(book.author, 18, slotWidth * 0.72, slotHeight - 36);
+            ctx.restore();
+        });
     });
     texture.wrapS = THREE.ClampToEdgeWrapping;
     texture.wrapT = THREE.ClampToEdgeWrapping;
-    return texture;
+    return { texture, slotCount };
 }
 
 export class ShelfObjectFactory {
@@ -98,6 +99,13 @@ export class ShelfObjectFactory {
             return x - Math.floor(x); // 0..1
         };
 
+        const { texture: spineAtlasTexture, slotCount } = createBookSpineAtlas(books, '#f0e8d8');
+        /** @type {THREE.BufferGeometry[]} */
+        const spineGeometries = [];
+        const spinePosition = new THREE.Vector3();
+        const spineScale = new THREE.Vector3();
+        const spineMatrix = new THREE.Matrix4();
+
         let cursorX = -0.52;
         const bodyMatrix = new THREE.Matrix4();
         const bodyPosition = new THREE.Vector3();
@@ -119,29 +127,38 @@ export class ShelfObjectFactory {
             bookBodies.setColorAt(index, bodyColor);
             bookTransforms.push({ position: bodyPosition.clone(), quaternion: bodyQuaternion.clone() });
 
-            // Spine label -- a thin plane sitting just proud of the spine's
-            // front cap so the title/author text never z-fights the cover.
-            const spineTexture = createBookSpineTexture(data.title, data.author, data.font, '#f0e8d8');
-            const spinePlane = new THREE.Mesh(
-                new THREE.PlaneGeometry(1, 1),
-                new THREE.MeshStandardMaterial({
-                    map: spineTexture,
-                    transparent: true,
-                    roughness: 0.6,
-                    metalness: 0.0
-                })
-            );
-            spinePlane.position.set(bodyPosition.x, bodyPosition.y, bodyPosition.z + bookDepth / 2 + 0.008);
-            spinePlane.quaternion.copy(bodyQuaternion);
-            spinePlane.scale.set(data.width * 0.86, data.height * 0.9, 1);
-            spinePlane.castShadow = false;
-            group.add(spinePlane);
+            // Spine label quad mapped to its slot in the shared spine atlas.
+            const spineGeo = new THREE.PlaneGeometry(1, 1);
+            const uvAttr = spineGeo.getAttribute('uv');
+            const uMin = index / slotCount;
+            const uMax = (index + 1) / slotCount;
+            for (let v = 0; v < uvAttr.count; v++) {
+                uvAttr.setX(v, uMin + uvAttr.getX(v) * (uMax - uMin));
+            }
+            spinePosition.set(bodyPosition.x, bodyPosition.y, bodyPosition.z + bookDepth / 2 + 0.008);
+            spineScale.set(data.width * 0.86, data.height * 0.9, 1);
+            spineMatrix.compose(spinePosition, bodyQuaternion, spineScale);
+            spineGeo.applyMatrix4(spineMatrix);
+            spineGeometries.push(spineGeo);
 
             cursorX += data.width + 0.012;
         });
         bookBodies.instanceMatrix.needsUpdate = true;
         if (bookBodies.instanceColor) bookBodies.instanceColor.needsUpdate = true;
         group.add(bookBodies);
+
+        const mergedSpines = new THREE.Mesh(
+            BufferGeometryUtils.mergeGeometries(spineGeometries),
+            new THREE.MeshStandardMaterial({
+                map: spineAtlasTexture,
+                transparent: true,
+                roughness: 0.6,
+                metalness: 0.0
+            })
+        );
+        spineGeometries.forEach((g) => g.dispose());
+        mergedSpines.castShadow = false;
+        group.add(mergedSpines);
 
         // Exposed page block: a shared unit-cube geometry instanced once per
         // book, non-uniformly scaled per instance so every book's visible page
@@ -382,6 +399,8 @@ export class ShelfObjectFactory {
         });
 
         const mergedVines = BufferGeometryUtils.mergeGeometries(vineGeometries.concat(petioleGeometries));
+        vineGeometries.forEach((g) => g.dispose());
+        petioleGeometries.forEach((g) => g.dispose());
         const vine = new THREE.Mesh(
             mergedVines,
             vineMaterial
@@ -393,6 +412,8 @@ export class ShelfObjectFactory {
             BufferGeometryUtils.mergeGeometries(nodeGeometries),
             nodeMaterial
         );
+        nodeGeometries.forEach((g) => g.dispose());
+        unitNodeGeometry.dispose();
         nodes.castShadow = true;
         group.add(nodes);
 
@@ -526,7 +547,6 @@ export class ShelfObjectFactory {
             screenMaterial
         );
         screen.position.set(0, bodyHeight / 2, bodyDepth / 2 + 0.009);
-        screen.layers.enable(1); // Bloom layer -- LEDs should glow like the monitor/lamp
         group.add(screen);
 
         addContactShadow(group, bodyWidth * 1.1, bodyDepth * 2.2, -0.001);

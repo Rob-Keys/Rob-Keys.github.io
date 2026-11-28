@@ -13,6 +13,8 @@ const LOGICAL_WIDTH = 1280;
 const LOGICAL_VISIBLE_HEIGHT = 560;
 const DEVICE_WIDTH = 1024;
 const DEVICE_HEIGHT = 512;
+const CHROME_HEIGHT_LOGICAL = 102; // titleBar (30) + tabBar (32) + addressBar (40)
+const ESTIMATED_CONTENT_HEIGHT_LOGICAL = 1776;
 const PAGE_MARGIN = 72;
 const PAGE_WIDTH = LOGICAL_WIDTH - (PAGE_MARGIN * 2);
 const FONT_STACK = 'Arial, Helvetica, sans-serif';
@@ -42,15 +44,8 @@ export class MonitorRenderer {
 
         const scaleX = this.deviceWidth / this.logicalWidth;
         const scaleY = this.deviceHeight / this.logicalVisibleHeight;
-        const scratch = document.createElement('canvas');
-        scratch.width = this.deviceWidth;
-        scratch.height = this.deviceHeight;
-        const scratchCtx = scratch.getContext('2d');
-        if (!scratchCtx) throw new Error('Failed to get 2D context for monitor canvas');
 
-        scratchCtx.scale(scaleX, scaleY);
-        this.chromeHeightLogical = this._renderBrowserChrome(scratchCtx);
-
+        this.chromeHeightLogical = CHROME_HEIGHT_LOGICAL;
         this.chromeHeightDevice = Math.ceil(this.chromeHeightLogical * scaleY);
         this.chromeCanvas = document.createElement('canvas');
         this.chromeCanvas.width = this.deviceWidth;
@@ -60,23 +55,32 @@ export class MonitorRenderer {
         chromeCtx.scale(scaleX, scaleY);
         this._renderBrowserChrome(chromeCtx);
 
-        scratchCtx.setTransform(scaleX, 0, 0, scaleY, 0, 0);
-        const contentHeightLogical = this._renderContent(scratchCtx);
-        this.contentHeightLogical = contentHeightLogical;
-        this.maxScrollOffset = Math.max(
-            0,
-            contentHeightLogical - (this.logicalVisibleHeight - this.chromeHeightLogical)
-        );
-        const contentHeightDevice = Math.ceil(contentHeightLogical * scaleY) + 24;
+        const initialContentHeightDevice = Math.ceil(ESTIMATED_CONTENT_HEIGHT_LOGICAL * scaleY) + 24;
         this.contentCanvas = document.createElement('canvas');
         this.contentCanvas.width = this.deviceWidth;
-        this.contentCanvas.height = contentHeightDevice;
+        this.contentCanvas.height = initialContentHeightDevice;
         const contentCtx = this.contentCanvas.getContext('2d');
         if (!contentCtx) throw new Error('Failed to get 2D context for monitor canvas');
         contentCtx.fillStyle = '#f7f7f5';
         contentCtx.fillRect(0, 0, this.contentCanvas.width, this.contentCanvas.height);
         contentCtx.scale(scaleX, scaleY);
-        this._renderContent(contentCtx);
+        const contentHeightLogical = this._renderContent(contentCtx);
+
+        // If layout copy ever grows past the pre-allocated height, grow once and redraw.
+        const requiredHeightDevice = Math.ceil(contentHeightLogical * scaleY) + 24;
+        if (requiredHeightDevice > this.contentCanvas.height) {
+            this.contentCanvas.height = requiredHeightDevice;
+            contentCtx.fillStyle = '#f7f7f5';
+            contentCtx.fillRect(0, 0, this.contentCanvas.width, this.contentCanvas.height);
+            contentCtx.scale(scaleX, scaleY);
+            this._renderContent(contentCtx);
+        }
+
+        this.contentHeightLogical = contentHeightLogical;
+        this.maxScrollOffset = Math.max(
+            0,
+            contentHeightLogical - (this.logicalVisibleHeight - this.chromeHeightLogical)
+        );
 
         this.canvas = document.createElement('canvas');
         this.canvas.width = this.deviceWidth;

@@ -72,34 +72,6 @@ export function createCanvasTexture(width, height, renderFn) {
     return { canvas, ctx, texture };
 }
 
-/**
- * Wrap text onto a canvas context across multiple lines.
- * @param {CanvasRenderingContext2D} ctx
- * @param {string} text
- * @param {number} x
- * @param {number} y
- * @param {number} maxWidth
- * @param {number} lineHeight
- * @returns {number} Y position after the last line.
- */
-export function wrapText(ctx, text, x, y, maxWidth, lineHeight) {
-    const words = text.split(' ');
-    let line = '';
-    let currentY = y;
-    for (const word of words) {
-        const testLine = line + word + ' ';
-        if (ctx.measureText(testLine).width > maxWidth && line !== '') {
-            ctx.fillText(line, x, currentY);
-            line = word + ' ';
-            currentY += lineHeight;
-        } else {
-            line = testLine;
-        }
-    }
-    ctx.fillText(line, x, currentY);
-    return currentY + lineHeight;
-}
-
 const _roundedRectShapeCache = new Map();
 
 /**
@@ -440,25 +412,36 @@ export function createContactShadowTexture() {
     return texture;
 }
 
+/** @type {THREE.PlaneGeometry | null} */
+let _contactShadowGeometry = null;
+/** @type {THREE.MeshBasicMaterial | null} */
+let _contactShadowMaterial = null;
+
 /**
  * Create a contact shadow plane beneath an object (Phase 3.1).
- * Returns a mesh ready to add to the scene; position it under your object.
+ * Shares one unit PlaneGeometry and one MeshBasicMaterial across all contact
+ * cards, sizing each instance via its scale.
  * @param {number} width - Contact shadow width
  * @param {number} depth - Contact shadow depth
  * @returns {THREE.Mesh}
  */
 export function createContactShadowPlane(width, depth) {
-    const geometry = new THREE.PlaneGeometry(width, depth);
-    const material = new THREE.MeshBasicMaterial({
-        map: createContactShadowTexture(),
-        color: 0x000000,
-        transparent: true,
-        opacity: 0.4,
-        depthWrite: false,
-        side: THREE.DoubleSide
-    });
+    if (!_contactShadowGeometry) {
+        _contactShadowGeometry = new THREE.PlaneGeometry(1, 1);
+    }
+    if (!_contactShadowMaterial) {
+        _contactShadowMaterial = new THREE.MeshBasicMaterial({
+            map: createContactShadowTexture(),
+            color: 0x000000,
+            transparent: true,
+            opacity: 0.4,
+            depthWrite: false,
+            side: THREE.DoubleSide
+        });
+    }
 
-    const plane = new THREE.Mesh(geometry, material);
+    const plane = new THREE.Mesh(_contactShadowGeometry, _contactShadowMaterial);
+    plane.scale.set(width, depth, 1);
     plane.renderOrder = 0;
     plane.userData.isContactShadow = true;
     return plane;

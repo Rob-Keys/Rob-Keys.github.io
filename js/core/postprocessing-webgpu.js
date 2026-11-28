@@ -32,68 +32,80 @@ export class WebGPUPostProcessing {
      * @param {import('../config/config.js').RenderingConfig} renderingConfig
      */
     constructor(renderer, scene, camera, renderingConfig) {
+        this.scene = scene;
+        this.camera = camera;
         this.pipeline = new THREE.RenderPipeline(renderer);
         this.grainAmplitude = uniform(renderingConfig.filmGrainAmplitude);
         this.vignetteIntensity = uniform(renderingConfig.vignetteIntensity);
+        this.resolutionScale = renderingConfig.postProcessResolutionScale;
         this.bloomEnabled = renderingConfig.enableBloom !== false;
 
-        const scenePass = pass(scene, camera);
-        scenePass.setMRT(mrt({ output, emissive }));
+        /** @type {ReturnType<typeof pass> | null} */
+        this.scenePass = null;
+        /** @type {ReturnType<typeof bloom> | null} */
+        this.bloomNode = null;
 
-        const sceneColor = scenePass.getTextureNode('output');
-        const emissiveColor = scenePass.getTextureNode('emissive');
-        const bloomNode = bloom(
-            emissiveColor,
-            0.62,
-            0.60,
-            0.0
-        );
-        bloomNode.setResolutionScale(renderingConfig.postProcessResolutionScale);
-        this.bloomNode = bloomNode;
-
-        const colorWithBloom = sceneColor.add(bloomNode);
         const centeredUv = uv().sub(0.5);
-        const grainNoise = fract(
+        this.grainNoise = fract(
             sin(uv().mul(1000).add(time).dot(vec2(12.9898, 78.233)))
                 .mul(43758.5453)
         ).sub(0.5).mul(this.grainAmplitude);
-        const vignette = float(1).sub(
+        this.vignette = float(1).sub(
             this.vignetteIntensity.mul(centeredUv.dot(centeredUv)).mul(2)
         );
 
-        this.sceneColor = sceneColor;
-        this.colorWithBloom = colorWithBloom;
-        this.grainNoise = grainNoise;
-        this.vignette = vignette;
-        this._updateOutputNode();
+        this._rebuildGraph();
     }
 
     /**
-     * Enable or skip the bloom branch. The scene pass keeps its MRT definition
-     * stable for the initial shader compilation; when disabled, the emissive
-     * attachment is no longer consumed and the multi-pass bloom graph is not
-     * executed by the final pipeline.
+     * Enable or disable the emissive MRT + bloom pass. When bloom is off (low
+     * quality tier), rebuilds with a single-attachment scene pass so the GPU
+     * avoids writing an unused emissive render target every frame.
      * @param {boolean} enabled
      */
     setBloomEnabled(enabled) {
         if (this.bloomEnabled === enabled) return;
         this.bloomEnabled = enabled;
-        this._updateOutputNode();
+        this._rebuildGraph();
     }
 
-    _updateOutputNode() {
-        const color = this.bloomEnabled ? this.colorWithBloom : this.sceneColor;
+    _rebuildGraph() {
+        const previousPass = this.scenePass;
+        const previousBloom = this.bloomNode;
+
+        const scenePass = pass(this.scene, this.camera);
+        let color;
+        if (this.bloomEnabled) {
+            scenePass.setMRT(mrt({ output, emissive }));
+            const sceneColor = scenePass.getTextureNode('output');
+            const emissiveColor = scenePass.getTextureNode('emissive');
+            const bloomNode = bloom(emissiveColor, 0.62, 0.60, 0.0);
+            bloomNode.setResolutionScale(this.resolutionScale);
+            this.bloomNode = bloomNode;
+            color = sceneColor.add(bloomNode);
+        } else {
+            this.bloomNode = null;
+            color = scenePass.getTextureNode('output');
+        }
+
+        this.scenePass = scenePass;
         this.pipeline.outputNode = vec4(
             color.rgb.add(this.grainNoise).mul(this.vignette),
             color.a
         );
         this.pipeline.needsUpdate = true;
+
+        previousBloom?.dispose();
+        previousPass?.dispose();
     }
 
     /** @param {number} scale */
     setResolutionScale(scale) {
-        this.bloomNode.setResolutionScale(scale);
-        this.pipeline.needsUpdate = true;
+        this.resolutionScale = scale;
+        if (this.bloomNode) {
+            this.bloomNode.setResolutionScale(scale);
+            this.pipeline.needsUpdate = true;
+        }
     }
 
     /** @param {number} amplitude */

@@ -98,8 +98,9 @@ export class LightingSystem {
      * Create environment map from HDRI for realistic reflections only.
      * The HDRI drives material reflections/IBL; direct scene illumination
      * comes from discrete lights so we can control it precisely.
+     * @param {(() => void) | null} [onLoaded]
      */
-    loadEnvironmentMap() {
+    loadEnvironmentMap(onLoaded = null) {
         const pmremGenerator = new THREE.PMREMGenerator(this.renderer);
         const loader = new HDRLoader(this.loadingManager || undefined);
         loader.load('assets/textures/env.hdr', (texture) => {
@@ -108,6 +109,7 @@ export class LightingSystem {
             this.envMap = envMap;
             texture.dispose();
             pmremGenerator.dispose();
+            onLoaded?.();
         });
     }
 
@@ -224,7 +226,7 @@ export class LightingSystem {
         // origin is the bulb inside the actual shade (not an arbitrary point above
         // the fixture), so the pool of light and the cast shadow agree with the
         // object the viewer can see.
-        const deskLamp = new THREE.SpotLight(0xffa24a, 8.5, 5, Math.PI / 5.5, 0.28, 2);
+        const deskLamp = new THREE.SpotLight(0xffa24a, 9.0, 5, Math.PI / 5.5, 0.28, 2);
         deskLamp.position.set(2.72, 1.97, -0.56);
         deskLamp.target.position.set(2.14, 0.99, 0.30);
         deskLamp.castShadow = !isMobile;
@@ -236,27 +238,18 @@ export class LightingSystem {
         this.scene.add(deskLamp.target);
         this.lights.deskLamp = deskLamp;
 
-        // Lamp shade upward glow — warm amber light escaping through the top of the shade.
-        // Also simulates the lamp warming the ceiling directly above it.
-        const lampShadeGlow = new THREE.PointLight(0xffb840, 0.65, 2.4, 2);
-        lampShadeGlow.position.set(2.72, 2.00, -0.56);
-        this.scene.add(lampShadeGlow);
-
         // Desk bounce — soft warm PointLight just above desk surface under the lamp cone.
-        // Simulates light bouncing off the wood desktop and illuminating the undersides of
-        // the keyboard, mouse, and base of the monitor. Intensity/distance bumped slightly
-        // (was 0.6/2.5) to cover the lamp-base ambient glow the deleted factory
-        // warmFillLight used to provide.
-        const deskBounce = new THREE.PointLight(0xffcf90, 0.90, 2.4, 2);
-        deskBounce.position.set(2.12, 1.02, 0.18);
+        // Covers both the desktop bounce and nearby warm lamp-shade fill without paying
+        // for a second overlapping PointLight across every fragment.
+        const deskBounce = new THREE.PointLight(0xffcf90, 1.05, 2.6, 2);
+        deskBounce.position.set(2.18, 1.08, 0.14);
         this.scene.add(deskBounce);
 
-        // Monitor bounce — 6500K daylight-balanced screen glow.
-        // Monitors typically emit 200–400 cd/m² at 6500K. The blue-white color is far cooler
-        // than the lamp and that contrast is what makes the scene read as real.
-        // Positioned just in front of the monitor, aimed back toward keyboard and wrists.
-        const monitorBounce = new THREE.PointLight(0xc8ddff, 0.65, 5, 2);
-        monitorBounce.position.set(0, 1.8, 0.4);
+        // Monitor bounce — single 6500K daylight-balanced screen glow covering the
+        // dual-monitor setup, avoiding separate per-monitor PointLights in the
+        // forward fragment shader.
+        const monitorBounce = new THREE.PointLight(0xc8ddff, 1.25, 5.5, 2);
+        monitorBounce.position.set(0, 2.0, -0.35);
         this.scene.add(monitorBounce);
         this.lights.rim = monitorBounce;
     }

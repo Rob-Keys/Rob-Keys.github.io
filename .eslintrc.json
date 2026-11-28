@@ -4,8 +4,7 @@
     "es2020": true
   },
   "globals": {
-    "THREE": "readonly",
-    "gsap": "readonly"
+    "THREE": "readonly"
   },
   "parserOptions": {
     "ecmaVersion": 2020,

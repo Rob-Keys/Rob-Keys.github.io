@@ -10,12 +10,11 @@ if (button instanceof HTMLButtonElement) {
 
 void (async () => {
     try {
-        // Give the browser two animation frames to paint the lightweight boot UI
-        // before evaluating the Three.js scene graph and initializing WebGPU.
-        // A single rAF callback runs before paint, so the nested frame creates an
-        // actual rendering opportunity without adding a perceptible startup wait.
+        // Start fetching the main chunk immediately so download overlaps with
+        // the two animation frames that paint the lightweight boot UI.
+        const mainModulePromise = import('./core/main.js');
         await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-        const { startPortfolio } = await import('./core/main.js');
+        const { startPortfolio } = await mainModulePromise;
         await startPortfolio();
     } catch (error) {
         console.error('Could not load the 3D experience.', error);

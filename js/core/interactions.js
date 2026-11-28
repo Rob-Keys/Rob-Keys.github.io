@@ -5,9 +5,36 @@
  */
 
 import * as THREE from 'three/webgpu';
-import { gsap } from 'gsap';
 import { PORTFOLIO_CONFIG, ZOOM_CONFIG } from '../config/config.js';
 import { MonitorRenderer } from '../factories/monitor-renderer.js';
+
+/**
+ * Cubic ease-in-out matching GSAP's `power3.inOut`.
+ * @param {number} t
+ * @returns {number}
+ */
+function easePower3InOut(t) {
+    return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+}
+
+/**
+ * Quadratic ease-out matching GSAP's `power1.out`.
+ * @param {number} t
+ * @returns {number}
+ */
+function easePower1Out(t) {
+    return 1 - (1 - t) * (1 - t);
+}
+
+/**
+ * @typedef {{
+ *   startTime: number,
+ *   durationMs: number,
+ *   ease: (t: number) => number,
+ *   onProgress: (eased: number) => void,
+ *   onComplete?: () => void
+ * }} ActiveTween
+ */
 
 export class InteractionManager {
     /**
@@ -38,16 +65,24 @@ export class InteractionManager {
 
         this.monitorScrollOffset = 0;
         this.monitorMesh = null;
+        /** @type {THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial | null} */
+        this._monitorScreenMaterial = null;
+        this._monitorScrollScheduled = false;
         this.hoveredObject = null;
         this.lastTouchTime = 0;
         this.touchStartPosition = new THREE.Vector2();
+        /** @type {HTMLElement | null} */ this.canvasContainer = null;
         this.canvas = null;
         this._pointerInsideCanvas = false;
         this._hoverRaycastScheduled = false;
+        /** @type {Map<string, ActiveTween>} */ this._activeTweens = new Map();
+        /** @type {number | null} */ this._tweenFrameId = null;
 
         // Hint glow state -- the hovered object gets an immediate outline.
         /** @type {THREE.Group | null} */ this.hintOutlineGroup = null;
         /** @type {THREE.MeshBasicMaterial | null} */ this.hintOutlineMaterial = null;
+        /** @type {Map<THREE.Object3D, THREE.Mesh[]>} */ this._hintOutlineMeshesByTarget = new Map();
+        /** @type {THREE.Mesh[]} */ this._activeHintMeshes = [];
         this.hintActive = false;
 
         this.motionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
@@ -74,10 +109,72 @@ export class InteractionManager {
     }
 
     /**
+     * Start a keyed tween using a single shared requestAnimationFrame loop that
+     * sleeps completely whenever no tweens are active.
+     * @param {string} key
+     * @param {number} durationSeconds
+     * @param {(t: number) => number} ease
+     * @param {(eased: number) => void} onProgress
+     * @param {() => void} [onComplete]
+     */
+    _startTween(key, durationSeconds, ease, onProgress, onComplete) {
+        this._activeTweens.delete(key);
+        if (durationSeconds <= 0) {
+            onProgress(1);
+            onComplete?.();
+            return;
+        }
+        this._activeTweens.set(key, {
+            startTime: performance.now(),
+            durationMs: durationSeconds * 1000,
+            ease,
+            onProgress,
+            onComplete
+        });
+        if (this._tweenFrameId === null) {
+            this._tweenFrameId = window.requestAnimationFrame((now) => this._tickTweens(now));
+        }
+    }
+
+    /** @param {string} key */
+    _cancelTween(key) {
+        this._activeTweens.delete(key);
+        if (this._activeTweens.size === 0 && this._tweenFrameId !== null) {
+            window.cancelAnimationFrame(this._tweenFrameId);
+            this._tweenFrameId = null;
+        }
+    }
+
+    /** @param {number} now */
+    _tickTweens(now) {
+        this._tweenFrameId = null;
+        /** @type {[string, ActiveTween][]} */
+        const completed = [];
+        for (const [key, tween] of this._activeTweens) {
+            const raw = Math.min(1, Math.max(0, (now - tween.startTime) / tween.durationMs));
+            tween.onProgress(tween.ease(raw));
+            if (raw >= 1) {
+                completed.push([key, tween]);
+            }
+        }
+        for (const [key, tween] of completed) {
+            // Only remove if not replaced by a newer tween during onProgress.
+            if (this._activeTweens.get(key) === tween) {
+                this._activeTweens.delete(key);
+                tween.onComplete?.();
+            }
+        }
+        if (this._activeTweens.size > 0 && this._tweenFrameId === null) {
+            this._tweenFrameId = window.requestAnimationFrame((nextNow) => this._tickTweens(nextNow));
+        }
+    }
+
+    /**
      * Initialize all event listeners
      */
     initEventListeners() {
-        const canvas = document.getElementById('canvas-container')?.querySelector('canvas');
+        this.canvasContainer = document.getElementById('canvas-container');
+        const canvas = this.canvasContainer?.querySelector('canvas');
         if (canvas instanceof HTMLCanvasElement) {
             this.canvas = canvas;
             canvas.addEventListener('pointerenter', () => {
@@ -87,7 +184,7 @@ export class InteractionManager {
             canvas.addEventListener('pointerleave', () => this.onPointerLeave());
         }
         window.addEventListener('click', (e) => this.onMouseClick(e));
-        window.addEventListener('wheel', (e) => this.onMouseWheel(e));
+        window.addEventListener('wheel', (e) => this.onMouseWheel(e), { passive: false });
         
         // Add touch listeners for better mobile support
         window.addEventListener('touchstart', (e) => this.onTouchStart(e), { passive: true });
@@ -125,14 +222,14 @@ export class InteractionManager {
     }
 
     onTouchStart(event) {
-        if (event.target instanceof Element && !document.getElementById('canvas-container')?.contains(event.target)) return;
+        if (event.target instanceof Element && !this.canvasContainer?.contains(event.target)) return;
         if (event.touches.length > 0) {
             this.touchStartPosition.set(event.touches[0].clientX, event.touches[0].clientY);
         }
     }
 
     onTouchEnd(event) {
-        if (event.target instanceof Element && !document.getElementById('canvas-container')?.contains(event.target)) return;
+        if (event.target instanceof Element && !this.canvasContainer?.contains(event.target)) return;
         if (event.changedTouches.length > 0) {
             const touch = event.changedTouches[0];
             const dx = touch.clientX - this.touchStartPosition.x;
@@ -219,8 +316,7 @@ export class InteractionManager {
      * Handle mouse clicks on objects
      */
     onMouseClick(event) {
-        const canvasContainer = document.getElementById('canvas-container');
-        if (event.type === 'click' && event.target instanceof Element && !canvasContainer?.contains(event.target)) return;
+        if (event.type === 'click' && event.target instanceof Element && !this.canvasContainer?.contains(event.target)) return;
 
         // Ignore native click events if we just handled a touch tap
         if (event.type === 'click' && Date.now() - this.lastTouchTime < 500) return;
@@ -266,8 +362,7 @@ export class InteractionManager {
             this.originalControlsTarget = { x: this.controls.target.x, y: this.controls.target.y, z: this.controls.target.z };
         }
         const transitionId = ++this._cameraTransitionId;
-        gsap.killTweensOf(this.camera.position);
-        gsap.killTweensOf(this.controls.target);
+        this._cancelTween('camera');
         this.currentZoomedObject = object;
         this.controls.enabled = false;
 
@@ -283,11 +378,10 @@ export class InteractionManager {
         const yOffset = zoomSettings.yOffset;
         const targetYOffset = zoomSettings.targetYOffset || 0;
 
-
-
         // Store monitor reference for scroll functionality
         if (objectName === 'monitor') {
             this.monitorMesh = object;
+            this._monitorScreenMaterial = null;
         }
 
         let offsetX = 0;
@@ -299,34 +393,36 @@ export class InteractionManager {
             offsetZ = Math.cos(rotationY) * zoomDistance;
         }
 
-        const zoomPosition = {
-            x: objectPosition.x + offsetX,
-            y: objectPosition.y + yOffset,
-            z: objectPosition.z + offsetZ
-        };
+        const startCamX = this.camera.position.x;
+        const startCamY = this.camera.position.y;
+        const startCamZ = this.camera.position.z;
+        const endCamX = objectPosition.x + offsetX;
+        const endCamY = objectPosition.y + yOffset;
+        const endCamZ = objectPosition.z + offsetZ;
+
+        const startTargetX = this.controls.target.x;
+        const startTargetY = this.controls.target.y;
+        const startTargetZ = this.controls.target.z;
+        const endTargetX = objectPosition.x;
+        const endTargetY = objectPosition.y + targetYOffset;
+        const endTargetZ = objectPosition.z;
 
         const duration = this.reducedMotion ? 0 : PORTFOLIO_CONFIG.animation.zoomDuration;
-        const ease = PORTFOLIO_CONFIG.animation.zoomEase;
 
-        // Animate camera
-        gsap.to(this.camera.position, {
-            x: zoomPosition.x,
-            y: zoomPosition.y,
-            z: zoomPosition.z,
-            duration: duration,
-            ease: ease,
-            onUpdate: () => { if (transitionId === this._cameraTransitionId) this.requestRender(); }
+        this._startTween('camera', duration, easePower3InOut, (eased) => {
+            if (transitionId !== this._cameraTransitionId) return;
+            this.camera.position.set(
+                startCamX + (endCamX - startCamX) * eased,
+                startCamY + (endCamY - startCamY) * eased,
+                startCamZ + (endCamZ - startCamZ) * eased
+            );
+            this.controls.target.set(
+                startTargetX + (endTargetX - startTargetX) * eased,
+                startTargetY + (endTargetY - startTargetY) * eased,
+                startTargetZ + (endTargetZ - startTargetZ) * eased
+            );
+            this.requestRender();
         });
-
-        gsap.to(this.controls.target, {
-            x: objectPosition.x,
-            y: objectPosition.y + targetYOffset,
-            z: objectPosition.z,
-            duration: duration,
-            ease: ease
-        });
-
-
     }
 
     /**
@@ -335,32 +431,40 @@ export class InteractionManager {
     resetCamera() {
         if (this.currentZoomedObject) {
             const transitionId = ++this._cameraTransitionId;
-            gsap.killTweensOf(this.camera.position);
-            gsap.killTweensOf(this.controls.target);
+            this._cancelTween('camera');
             const duration = this.reducedMotion ? 0 : PORTFOLIO_CONFIG.animation.zoomDuration;
-            const ease = PORTFOLIO_CONFIG.animation.zoomEase;
 
-            // Animate camera back to original position
-            gsap.to(this.camera.position, {
-                x: this.originalCameraPosition.x,
-                y: this.originalCameraPosition.y,
-                z: this.originalCameraPosition.z,
-                duration: duration,
-                ease: ease,
-                onUpdate: () => { if (transitionId === this._cameraTransitionId) this.requestRender(); }
-            });
+            const startCamX = this.camera.position.x;
+            const startCamY = this.camera.position.y;
+            const startCamZ = this.camera.position.z;
+            const endCamX = this.originalCameraPosition.x;
+            const endCamY = this.originalCameraPosition.y;
+            const endCamZ = this.originalCameraPosition.z;
 
-            gsap.to(this.controls.target, {
-                x: this.originalControlsTarget.x,
-                y: this.originalControlsTarget.y,
-                z: this.originalControlsTarget.z,
-                duration: duration,
-                ease: ease,
-                onComplete: () => {
-                    if (transitionId !== this._cameraTransitionId) return;
-                    this.controls.enabled = true;
-                    this.currentZoomedObject = null;
-                }
+            const startTargetX = this.controls.target.x;
+            const startTargetY = this.controls.target.y;
+            const startTargetZ = this.controls.target.z;
+            const endTargetX = this.originalControlsTarget.x;
+            const endTargetY = this.originalControlsTarget.y;
+            const endTargetZ = this.originalControlsTarget.z;
+
+            this._startTween('camera', duration, easePower3InOut, (eased) => {
+                if (transitionId !== this._cameraTransitionId) return;
+                this.camera.position.set(
+                    startCamX + (endCamX - startCamX) * eased,
+                    startCamY + (endCamY - startCamY) * eased,
+                    startCamZ + (endCamZ - startCamZ) * eased
+                );
+                this.controls.target.set(
+                    startTargetX + (endTargetX - startTargetX) * eased,
+                    startTargetY + (endTargetY - startTargetY) * eased,
+                    startTargetZ + (endTargetZ - startTargetZ) * eased
+                );
+                this.requestRender();
+            }, () => {
+                if (transitionId !== this._cameraTransitionId) return;
+                this.controls.enabled = true;
+                this.currentZoomedObject = null;
             });
         }
     }
@@ -369,44 +473,43 @@ export class InteractionManager {
      * Handle mouse wheel for scrolling monitor content
      */
     onMouseWheel(event) {
-        if (event.target instanceof Element && !document.getElementById('canvas-container')?.contains(event.target)) return;
+        if (event.target instanceof Element && !this.canvasContainer?.contains(event.target)) return;
 
         let shouldScroll = false;
 
         if (this.currentZoomedObject && this.currentZoomedObject.userData.name === 'monitor') {
             shouldScroll = true;
-        } else if (!this.currentZoomedObject) {
-            // Check if hovering over monitor when not zoomed
-            this.raycaster.setFromCamera(this.mouse, this.camera);
-            const intersects = this.raycaster.intersectObjects(this.interactiveObjects, true);
-
-            if (intersects.length > 0) {
-                /** @type {THREE.Object3D | null} */
-                let object = intersects[0].object;
-                while (object && !this.interactiveObjects.includes(object)) {
-                    object = object.parent;
-                }
-
-                if (object && object.userData.name === 'monitor') {
-                    shouldScroll = true;
-                    this.monitorMesh = object;
-                }
+        } else if (!this.currentZoomedObject && this.hoveredObject?.userData?.name === 'monitor') {
+            shouldScroll = true;
+            if (this.monitorMesh !== this.hoveredObject) {
+                this.monitorMesh = this.hoveredObject;
+                this._monitorScreenMaterial = null;
             }
         }
 
         if (shouldScroll) {
             event.preventDefault();
 
-            // Update scroll offset
-            this.monitorScrollOffset += event.deltaY * 0.5;
-            this.monitorScrollOffset = Math.max(
+            const nextOffset = Math.max(
                 0,
-                Math.min(this.monitorScrollOffset, this.monitorRenderer.getMaxScrollOffset())
+                Math.min(
+                    this.monitorScrollOffset + event.deltaY * 0.5,
+                    this.monitorRenderer.getMaxScrollOffset()
+                )
             );
+            if (nextOffset === this.monitorScrollOffset) return;
+            this.monitorScrollOffset = nextOffset;
 
-            // Update monitor texture
-            this.updateMonitorTexture();
-            this.requestRender();
+            // Coalesce high-frequency wheel/trackpad events to at most one
+            // canvas composite + GPU texture upload per animation frame.
+            if (!this._monitorScrollScheduled) {
+                this._monitorScrollScheduled = true;
+                window.requestAnimationFrame(() => {
+                    this._monitorScrollScheduled = false;
+                    this.updateMonitorTexture();
+                    this.requestRender();
+                });
+            }
         }
     }
 
@@ -416,38 +519,38 @@ export class InteractionManager {
     updateMonitorTexture() {
         if (!this.monitorMesh) return;
 
-        // Find the screen mesh within the monitor group (more robust search)
-        const screenMesh = this.monitorMesh.children.find(child =>
-            child instanceof THREE.Mesh && child.userData && child.userData.isScreen
-        ) || this.monitorMesh.children.find(child =>
-            child instanceof THREE.Mesh && child.material && child.material.map
-        );
+        let targetMaterial = this._monitorScreenMaterial;
+        if (!targetMaterial) {
+            // Find and cache the screen material once per monitor mesh
+            const screenMesh = this.monitorMesh.children.find(child =>
+                child instanceof THREE.Mesh && child.userData && child.userData.isScreen
+            ) || this.monitorMesh.children.find(child =>
+                child instanceof THREE.Mesh && child.material && child.material.map
+            );
 
-        if (screenMesh) {
-            const canvas = this.createMonitorCanvas(this.monitorScrollOffset);
+            if (!screenMesh || !(screenMesh instanceof THREE.Mesh)) return;
+            targetMaterial = Array.isArray(screenMesh.material)
+                ? screenMesh.material[4]
+                : screenMesh.material;
+            this._monitorScreenMaterial = targetMaterial;
+        }
 
-            // Handle multi-material mesh (texture is on index 4: Front)
-            let targetMaterial = screenMesh.material;
-            if (Array.isArray(screenMesh.material)) {
-                targetMaterial = screenMesh.material[4];
-            }
+        const canvas = this.createMonitorCanvas(this.monitorScrollOffset);
 
-            // Reuse existing texture if possible to prevent memory churn
-            if (targetMaterial.map && targetMaterial.map.isCanvasTexture) {
-                targetMaterial.map.image = canvas;
-                targetMaterial.map.needsUpdate = true;
-            } else {
-                const texture = new THREE.CanvasTexture(canvas);
-                texture.anisotropy = 8;
-                texture.minFilter = THREE.LinearMipmapLinearFilter;
-                texture.magFilter = THREE.LinearFilter;
-                texture.generateMipmaps = true;
-                if (texture.colorSpace !== undefined) texture.colorSpace = THREE.SRGBColorSpace;
-                texture.colorSpace = THREE.SRGBColorSpace;
-                targetMaterial.map = texture;
-                targetMaterial.emissiveMap = texture;
-                targetMaterial.needsUpdate = true;
-            }
+        // Reuse existing texture if possible to prevent memory churn
+        if (targetMaterial.map && targetMaterial.map.isCanvasTexture) {
+            targetMaterial.map.image = canvas;
+            targetMaterial.map.needsUpdate = true;
+        } else {
+            const texture = new THREE.CanvasTexture(canvas);
+            texture.anisotropy = 8;
+            texture.minFilter = THREE.LinearMipmapLinearFilter;
+            texture.magFilter = THREE.LinearFilter;
+            texture.generateMipmaps = true;
+            texture.colorSpace = THREE.SRGBColorSpace;
+            targetMaterial.map = texture;
+            targetMaterial.emissiveMap = texture;
+            targetMaterial.needsUpdate = true;
         }
     }
 
@@ -486,16 +589,19 @@ export class InteractionManager {
 
         this.hintOutlineGroup = new THREE.Group();
         this.hintOutlineGroup.visible = false;
+        this._hintOutlineMeshesByTarget.clear();
+        this._activeHintMeshes = [];
 
         const outlineMaterial = /** @type {THREE.MeshBasicMaterial} */ (this.hintOutlineMaterial);
         const INFLATE_SCALE = 1.012;
         for (const object of interactiveObjects) {
             object.updateMatrixWorld(true);
+            /** @type {THREE.Mesh[]} */
+            const targetMeshes = [];
             object.traverse((child) => {
                 if (!(child instanceof THREE.Mesh) || child instanceof THREE.InstancedMesh) return;
 
                 const outlineMesh = new THREE.Mesh(child.geometry, outlineMaterial);
-                child.updateMatrixWorld(true);
                 outlineMesh.matrix.copy(child.matrixWorld);
                 outlineMesh.matrix.decompose(outlineMesh.position, outlineMesh.quaternion, outlineMesh.scale);
                 outlineMesh.scale.multiplyScalar(INFLATE_SCALE);
@@ -504,7 +610,9 @@ export class InteractionManager {
                 outlineMesh.userData.outlineTarget = object;
                 outlineMesh.visible = false;
                 /** @type {THREE.Group} */ (this.hintOutlineGroup).add(outlineMesh);
+                targetMeshes.push(outlineMesh);
             });
+            this._hintOutlineMeshesByTarget.set(object, targetMeshes);
         }
 
         if (this.scene) this.scene.add(this.hintOutlineGroup);
@@ -517,14 +625,21 @@ export class InteractionManager {
         // A new hover target can arrive while the click fade is still running.
         // Stop that fade before restoring the outline so its completion callback
         // cannot hide a freshly targeted hint.
-        gsap.killTweensOf(this.hintOutlineMaterial);
+        this._cancelTween('hintFade');
+
+        for (const mesh of this._activeHintMeshes) {
+            mesh.visible = false;
+        }
+        this._activeHintMeshes = [];
 
         const visible = object !== null && this.currentZoomedObject === null;
-        this.hintOutlineGroup.traverse((child) => {
-            if (child instanceof THREE.Mesh) {
-                child.visible = visible && child.userData.outlineTarget === object;
+        if (visible && object) {
+            const targetMeshes = this._hintOutlineMeshesByTarget.get(object) || [];
+            for (const mesh of targetMeshes) {
+                mesh.visible = true;
             }
-        });
+            this._activeHintMeshes = targetMeshes;
+        }
         this.hintOutlineGroup.visible = visible;
         this.hintActive = visible;
         this.hintOutlineMaterial.opacity = visible ? 0.22 : 0;
@@ -536,30 +651,21 @@ export class InteractionManager {
     hideHint() {
         if (!this.hintOutlineGroup || !this.hintOutlineMaterial || !this.hintActive) return;
 
-        gsap.killTweensOf(this.hintOutlineMaterial);
-        if (this.reducedMotion) {
-            this.hintOutlineMaterial.opacity = 0;
-            this.hintOutlineGroup.visible = false;
-            this.hintOutlineGroup.traverse((child) => {
-                if (child instanceof THREE.Mesh) child.visible = false;
-            });
-            this.hintActive = false;
-            this.requestRender();
-            return;
-        }
+        this._cancelTween('hintFade');
+        const material = this.hintOutlineMaterial;
+        const startOpacity = material.opacity;
+        const duration = this.reducedMotion ? 0 : 0.18;
 
-        gsap.to(this.hintOutlineMaterial, {
-            opacity: 0,
-            duration: 0.18,
-            ease: 'power1.out',
-            onUpdate: () => this.requestRender(),
-            onComplete: () => {
-                /** @type {THREE.Group} */ (this.hintOutlineGroup).visible = false;
-                /** @type {THREE.Group} */ (this.hintOutlineGroup).traverse((child) => {
-                    if (child instanceof THREE.Mesh) child.visible = false;
-                });
-                this.hintActive = false;
+        this._startTween('hintFade', duration, easePower1Out, (eased) => {
+            material.opacity = startOpacity * (1 - eased);
+            this.requestRender();
+        }, () => {
+            if (this.hintOutlineGroup) this.hintOutlineGroup.visible = false;
+            for (const mesh of this._activeHintMeshes) {
+                mesh.visible = false;
             }
+            this._activeHintMeshes = [];
+            this.hintActive = false;
         });
     }
 

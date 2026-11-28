@@ -124,6 +124,14 @@ export class FurnitureFactory {
                 material.needsUpdate = true;
             });
             state.pending = [];
+            // Free 1×1 placeholder textures once the real maps are bound.
+            const placeholders = this._placeholders[type];
+            if (placeholders) {
+                placeholders.diffuse.dispose();
+                placeholders.normal.dispose();
+                placeholders.roughness.dispose();
+                delete this._placeholders[type];
+            }
         }).catch((error) => {
             // Materials already have color-matched placeholders; keep them in
             // place on failure so a missing optional surface map cannot leave
@@ -143,6 +151,17 @@ export class FurnitureFactory {
     }
 
     /**
+     * Share an already-loaded (or in-flight) furniture texture so downstream
+     * factories reuse the same decoded bitmap without fetching or decoding it twice.
+     * @param {string} path
+     * @param {boolean} [useColorSpace]
+     * @returns {Promise<THREE.Texture>}
+     */
+    getSharedTexture(path, useColorSpace = false) {
+        return this._loadTexture(path, useColorSpace);
+    }
+
+    /**
      * @param {string} type
      * @param {number} roughness
      * @param {number} metalness
@@ -152,6 +171,7 @@ export class FurnitureFactory {
      *   default to a matte 0 rather than the 0.4 that made worn oak read as a
      *   glossy conference table.
      * @param {number} [clearcoatRoughness]
+     * @returns {THREE.MeshStandardMaterial}
      */
     _createTexturedMaterial(type, roughness, metalness, useRoughnessMap = false, color = null, clearcoat = 0, clearcoatRoughness = 0.3) {
         const state = this._textureState[type];
@@ -166,11 +186,15 @@ export class FurnitureFactory {
         };
         if (color !== null) matProps.color = color;
 
-        const material = new THREE.MeshPhysicalMaterial({
-            ...matProps,
-            clearcoat,
-            clearcoatRoughness
-        });
+        // Avoid the heavier MeshPhysicalMaterial shader on matte surfaces (walls, shelf)
+        // where clearcoat is zero.
+        const material = clearcoat > 0
+            ? new THREE.MeshPhysicalMaterial({
+                ...matProps,
+                clearcoat,
+                clearcoatRoughness
+            })
+            : new THREE.MeshStandardMaterial(matProps);
 
         if (!state.loaded) {
             material.userData.useRoughnessMap = useRoughnessMap;
@@ -222,6 +246,7 @@ export class FurnitureFactory {
             BufferGeometryUtils.mergeGeometries(legGeometries),
             legMaterial
         );
+        legGeometries.forEach((g) => g.dispose());
         mergedLegs.castShadow = true;
         group.add(mergedLegs);
 
@@ -378,6 +403,9 @@ export class FurnitureFactory {
             BufferGeometryUtils.mergeGeometries(bracketGeometries),
             bracketMaterial
         );
+        bracketGeometries.forEach((g) => g.dispose());
+        sideBracketGeometry.dispose();
+        scrollGeometry.dispose();
         mergedBrackets.castShadow = true;
         group.add(mergedBrackets);
 
@@ -385,6 +413,8 @@ export class FurnitureFactory {
             BufferGeometryUtils.mergeGeometries(screwGeometries),
             screwMaterial
         );
+        screwGeometries.forEach((g) => g.dispose());
+        screwGeometry.dispose();
         mergedScrews.castShadow = true;
         group.add(mergedScrews);
 
